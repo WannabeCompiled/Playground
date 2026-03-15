@@ -6,10 +6,9 @@ import (
 	"path/filepath"
 
 	"dreame-root/internal/logger"
-	"dreame-root/internal/ui"
+	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 
-	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 )
 
@@ -26,16 +25,14 @@ func NewStatusCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Com
 				return fmt.Errorf("load state: %w", err)
 			}
 
-			green := color.New(color.FgGreen)
-			red := color.New(color.FgRed)
-
-			ui.Header("WORKSPACE STATUS")
+			fmt.Println()
+			fmt.Println(tui.StyleBold.Render("WORKSPACE STATUS"))
 			fmt.Printf("  Workspace: %s\n", ws.Base)
 			fmt.Printf("  Robot:     %s\n", valueOrNA(state.RobotModel))
 			fmt.Println()
 
 			// Phases
-			ui.Header("PHASES")
+			fmt.Println(tui.StyleBold.Render("PHASES"))
 			phases := []struct {
 				name   string
 				status workspace.PhaseStatus
@@ -48,21 +45,20 @@ func NewStatusCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Com
 
 			for _, p := range phases {
 				if p.status.Completed {
-					green.Printf("  ✔ %-10s", p.name)
+					line := fmt.Sprintf("  %s %-10s", tui.IconCheck, p.name)
 					if p.status.Timestamp != nil {
-						fmt.Printf("  %s", p.status.Timestamp.Format("2006-01-02 15:04:05 UTC"))
+						line += fmt.Sprintf("  %s", p.status.Timestamp.Format("2006-01-02 15:04:05 UTC"))
 					}
-					fmt.Println()
+					fmt.Println(tui.StyleSuccess.Render(line))
 				} else {
-					red.Printf("  ✖ %-10s", p.name)
-					fmt.Println("  not completed")
+					fmt.Println(tui.StyleError.Render(fmt.Sprintf("  %s %-10s  not completed", tui.IconCross, p.name)))
 				}
 			}
 			fmt.Println()
 
 			// Config values
 			if state.ConfigValue != "" || state.Files.CheckValue != "" {
-				ui.Header("CONFIG VALUES")
+				fmt.Println(tui.StyleBold.Render("CONFIG VALUES"))
 				if state.ConfigValue != "" {
 					fmt.Printf("  Config: %s\n", state.ConfigValue)
 				}
@@ -77,7 +73,7 @@ func NewStatusCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Com
 
 			// Tool versions
 			if state.ToolVersions.SunxiFel != "" || state.ToolVersions.Fastboot != "" {
-				ui.Header("TOOL VERSIONS")
+				fmt.Println(tui.StyleBold.Render("TOOL VERSIONS"))
 				if state.ToolVersions.SunxiFel != "" {
 					fmt.Printf("  sunxi-fel: %s\n", state.ToolVersions.SunxiFel)
 				}
@@ -88,7 +84,7 @@ func NewStatusCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Com
 			}
 
 			// File inventory
-			ui.Header("FILE INVENTORY")
+			fmt.Println(tui.StyleBold.Render("FILE INVENTORY"))
 			printFileInventory(ws)
 
 			return nil

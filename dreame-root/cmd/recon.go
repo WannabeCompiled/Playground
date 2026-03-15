@@ -15,13 +15,13 @@ import (
 )
 
 // NewReconCmd creates the "recon" subcommand.
-func NewReconCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Command {
+func NewReconCmd(deps func() (*workspace.Workspace, *logger.Logger, bool)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "recon",
 		Short: "Guided FEL + fastboot recon to capture config value and data samples",
 		Long:  "Phase 1: Enter FEL mode, boot to fastboot, capture config value and data samples for dustbuilder.",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			ws, _ := deps()
+			ws, _, _ := deps()
 			ctx := context.Background()
 			totalSteps := 15
 

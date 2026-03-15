@@ -20,13 +20,13 @@ import (
 )
 
 // NewInstallCmd creates the "install" subcommand.
-func NewInstallCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Command {
+func NewInstallCmd(deps func() (*workspace.Workspace, *logger.Logger, bool)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "install",
 		Short: "Guide Valetudo installation on the rooted robot",
 		Long:  "Phase 3: Start httpbridge, guide SSH backup, install Valetudo, check for known issues.",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			ws, _ := deps()
+			ws, _, _ := deps()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			totalSteps := 12

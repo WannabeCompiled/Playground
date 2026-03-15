@@ -26,14 +26,14 @@ var expectedFlashFiles = []string{
 }
 
 // NewFlashCmd creates the "flash" subcommand.
-func NewFlashCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Command {
+func NewFlashCmd(deps func() (*workspace.Workspace, *logger.Logger, bool)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "flash <zip-path>",
 		Short: "Flash rooted firmware (DANGER: can brick device if interrupted)",
 		Long:  "Phase 2: Unpack dustbuilder firmware, enter FEL mode, flash via fastboot with safety gates.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			ws, _ := deps()
+			ws, _, _ := deps()
 			ctx := context.Background()
 			zipPath := args[0]
 			totalSteps := 12

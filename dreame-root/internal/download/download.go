@@ -9,14 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-
-	"github.com/schollz/progressbar/v3"
 )
 
 // File downloads a URL to the given destination path.
 // Writes to a temp file first, then renames on success.
 // If minSize/maxSize are > 0, the downloaded size is validated.
-func File(ctx context.Context, url, destPath string, minSize, maxSize int64) error {
+// If progress is non-nil, download bytes are also written to it for
+// external progress reporting (e.g., via tea.Program.Send).
+func File(ctx context.Context, url, destPath string, minSize, maxSize int64, progress io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
@@ -46,12 +46,15 @@ func File(ctx context.Context, url, destPath string, minSize, maxSize int64) err
 		os.Remove(tmp.Name()) // clean up on failure; no-op if renamed
 	}()
 
-	bar := progressbar.DefaultBytes(resp.ContentLength, filepath.Base(destPath))
-	written, err := io.Copy(io.MultiWriter(tmp, bar), resp.Body)
+	var dst io.Writer = tmp
+	if progress != nil {
+		dst = io.MultiWriter(tmp, progress)
+	}
+
+	written, err := io.Copy(dst, resp.Body)
 	if err != nil {
 		return fmt.Errorf("write download: %w", err)
 	}
-	fmt.Println() // newline after progress bar
 
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
@@ -72,7 +75,8 @@ func File(ctx context.Context, url, destPath string, minSize, maxSize int64) err
 }
 
 // ExtractTarGz downloads a tar.gz URL and extracts it to destDir.
-func ExtractTarGz(ctx context.Context, url, destDir string) error {
+// If progress is non-nil, download bytes are written to it.
+func ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
@@ -88,8 +92,10 @@ func ExtractTarGz(ctx context.Context, url, destDir string) error {
 		return fmt.Errorf("download %s: HTTP %d", url, resp.StatusCode)
 	}
 
-	bar := progressbar.DefaultBytes(resp.ContentLength, "extracting")
-	reader := io.TeeReader(resp.Body, bar)
+	var reader io.Reader = resp.Body
+	if progress != nil {
+		reader = io.TeeReader(resp.Body, progress)
+	}
 
 	gz, err := gzip.NewReader(reader)
 	if err != nil {
@@ -126,7 +132,6 @@ func ExtractTarGz(ctx context.Context, url, destDir string) error {
 			// we extract flat, skip directories
 		}
 	}
-	fmt.Println() // newline after progress bar
 
 	return nil
 }

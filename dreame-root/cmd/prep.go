@@ -117,7 +117,7 @@ func NewPrepCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Comma
 			if download.FileExists(fsblPath, 1000, 0) {
 				ui.Info("Stage1 files already exist, skipping download")
 			} else {
-				if err := download.ExtractTarGz(ctx, stage1URL, ws.Stage1Dir()); err != nil {
+				if err := download.ExtractTarGz(ctx, stage1URL, ws.Stage1Dir(), nil); err != nil {
 					return fmt.Errorf("download stage1: %w", err)
 				}
 				ui.Success("Stage1 FEL package extracted")
@@ -129,7 +129,7 @@ func NewPrepCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Comma
 			if download.FileExists(httpbridgePath, 1000, 0) {
 				ui.Info("httpbridge already exists, skipping download")
 			} else {
-				if err := download.File(ctx, httpbridgeURL, httpbridgePath, 0, 0); err != nil {
+				if err := download.File(ctx, httpbridgeURL, httpbridgePath, 0, 0, nil); err != nil {
 					return fmt.Errorf("download httpbridge: %w", err)
 				}
 				if err := os.Chmod(httpbridgePath, 0o755); err != nil {
@@ -144,7 +144,7 @@ func NewPrepCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.Comma
 			if download.FileExists(valetudoPath, 1000, 0) {
 				ui.Info("Valetudo binary already exists, skipping download")
 			} else {
-				if err := download.File(ctx, valetudoURL, valetudoPath, 0, 0); err != nil {
+				if err := download.File(ctx, valetudoURL, valetudoPath, 0, 0, nil); err != nil {
 					return fmt.Errorf("download valetudo: %w", err)
 				}
 				if err := os.Chmod(valetudoPath, 0o755); err != nil {

@@ -10,11 +10,22 @@ import (
 // FEL provides sunxi-fel specific operations.
 type FEL struct {
 	runner *Runner
+
+	// OnStatus is called with status messages during operations.
+	// In TUI mode, this sends messages via tea.Program.Send().
+	// If nil, status messages are silently dropped.
+	OnStatus func(string)
 }
 
 // NewFEL creates a FEL runner.
 func NewFEL(runner *Runner) *FEL {
 	return &FEL{runner: runner}
+}
+
+func (f *FEL) status(msg string) {
+	if f.OnStatus != nil {
+		f.OnStatus(msg)
+	}
 }
 
 // Verify runs "sunxi-fel ver" and checks for a successful response.
@@ -63,35 +74,35 @@ func (f *FEL) Exe(ctx context.Context, addr string) error {
 // write fsbl, exe fsbl, sleep 5s, write payload, exe payload,
 // then poll fastboot devices for up to 15 seconds.
 func (f *FEL) BootToFastboot(ctx context.Context, fsblPath, payloadPath string, fb *Fastboot) error {
-	fmt.Println("Writing FSBL...")
+	f.status("Writing FSBL...")
 	if err := f.Write(ctx, "0x28000", fsblPath); err != nil {
 		return fmt.Errorf("write fsbl: %w", err)
 	}
 
-	fmt.Println("Executing FSBL...")
+	f.status("Executing FSBL...")
 	if err := f.Exe(ctx, "0x28000"); err != nil {
 		return fmt.Errorf("exe fsbl: %w", err)
 	}
 
-	fmt.Println("Waiting 5 seconds for FSBL initialization...")
+	f.status("Waiting 5 seconds for FSBL initialization...")
 	select {
 	case <-time.After(5 * time.Second):
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 
-	fmt.Println("Writing payload...")
+	f.status("Writing payload...")
 	if err := f.Write(ctx, "0x4a000000", payloadPath); err != nil {
 		return fmt.Errorf("write payload: %w", err)
 	}
 
-	fmt.Println("Executing payload...")
+	f.status("Executing payload...")
 	if err := f.Exe(ctx, "0x4a000000"); err != nil {
 		return fmt.Errorf("exe payload: %w", err)
 	}
 
 	// Poll for fastboot device
-	fmt.Println("Waiting for fastboot device...")
+	f.status("Waiting for fastboot device...")
 	deadline := time.After(15 * time.Second)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -108,7 +119,7 @@ func (f *FEL) BootToFastboot(ctx context.Context, fsblPath, payloadPath string, 
 				continue // device might not be ready yet
 			}
 			if found {
-				fmt.Println("Fastboot device detected!")
+				f.status("Fastboot device detected!")
 				return nil
 			}
 		}

@@ -1,0 +1,627 @@
+package phases
+
+import (
+	"archive/zip"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/bubbles/v2/spinner"
+
+	"dreame-root/internal/exec"
+	"dreame-root/internal/logger"
+	"dreame-root/internal/tui"
+	"dreame-root/internal/workspace"
+)
+
+const totalFlashSteps = 12
+
+// Flash step IDs.
+const (
+	flashStepLoadState = iota + 1
+	flashStepUnpackZip
+	flashStepVerifyFiles
+	flashStepReadCheck
+	flashStepPreflight
+	flashStepConfirm
+	flashStepFELInstructions
+	flashStepVerifyFEL
+	flashStepBootFastboot
+	flashStepFlashSequence
+	flashStepReboot
+	flashStepSaveState
+)
+
+// flashPhaseState tracks the current interactive state.
+type flashPhaseState int
+
+const (
+	flashStateRunning flashPhaseState = iota
+	flashStatePreflight
+	flashStateDangerConfirm
+	flashStateWaitingFEL
+	flashStateRetryFEL
+	flashStateFlashing // critical — ctrl+C blocked
+)
+
+// Flash sub-command definition
+type flashCmd struct {
+	Label string
+	Args  []string
+}
+
+// FlashModel is the Bubbletea model for the flash phase.
+type FlashModel struct {
+	ws        *workspace.Workspace
+	log       *logger.Logger
+	altScreen bool
+	zipPath   string
+
+	steps   []tui.StepModel
+	spinner spinner.Model
+	state   *workspace.State
+	Err     error
+	done    bool
+
+	phaseState    flashPhaseState
+	prompt        tui.PromptModel
+	preflight     tui.PreflightModel
+	dangerConfirm tui.DangerConfirmModel
+	felError      string
+
+	// Flash sequence state
+	checkValue string
+	configVal  string
+	countdown  tui.CountdownModel
+	flashCmds  []flashCmd
+	flashStep  int
+	flashDone  []bool // which sub-commands completed
+	flashErr   error
+	ctrlcWarn  bool // show ctrl+c warning briefly
+}
+
+// expectedFlashFiles are the files that must be present in the dustbuilder zip.
+var expectedFlashFiles = []string{
+	"check.txt", "toc1.img", "boot.img", "rootfs.img", "fsbl.bin", "payload.bin",
+}
+
+// NewFlashModel creates a new flash phase model.
+func NewFlashModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool, zipPath string) FlashModel {
+	labels := []string{
+		"Loading state",
+		"Unpacking dustbuilder firmware zip",
+		"Verifying firmware files",
+		"Reading check value",
+		"Running pre-flight checklist",
+		"Confirmation required",
+		"Enter FEL mode",
+		"Verifying FEL connection",
+		"Booting to fastboot via FEL",
+		"FLASHING FIRMWARE",
+		"Rebooting robot",
+		"Saving state",
+	}
+
+	steps := make([]tui.StepModel, len(labels))
+	for i, l := range labels {
+		steps[i] = tui.NewStep(i+1, totalFlashSteps, l)
+	}
+
+	s := spinner.New(spinner.WithSpinner(spinner.Dot))
+
+	return FlashModel{
+		ws:        ws,
+		log:       log,
+		altScreen: altScreen,
+		zipPath:   zipPath,
+		steps:     steps,
+		spinner:   s,
+		countdown: tui.NewCountdown(160 * time.Second),
+	}
+}
+
+func (m FlashModel) Init() tea.Cmd {
+	return tea.Batch(m.spinner.Tick, m.runStep(flashStepLoadState))
+}
+
+func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyPressMsg:
+		// Block ctrl+c during flashing
+		if m.phaseState == flashStateFlashing {
+			if msg.String() == "ctrl+c" || msg.String() == "q" {
+				m.ctrlcWarn = true
+				return m, nil
+			}
+		}
+
+		if msg.String() == "ctrl+c" || msg.String() == "q" {
+			return m, tea.Quit
+		}
+
+		switch m.phaseState {
+		case flashStatePreflight:
+			var cmd tea.Cmd
+			m.preflight, cmd = m.preflight.Update(msg)
+			return m, cmd
+
+		case flashStateDangerConfirm:
+			var cmd tea.Cmd
+			m.dangerConfirm, cmd = m.dangerConfirm.Update(msg)
+			return m, cmd
+
+		case flashStateWaitingFEL:
+			var cmd tea.Cmd
+			m.prompt, cmd = m.prompt.Update(msg)
+			return m, cmd
+
+		case flashStateRetryFEL:
+			var cmd tea.Cmd
+			m.prompt, cmd = m.prompt.Update(msg)
+			return m, cmd
+		}
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		for i := range m.steps {
+			if m.steps[i].State == tui.StepRunning {
+				m.steps[i].Spinner = m.spinner
+			}
+		}
+		return m, cmd
+
+	case tui.CountdownTickMsg:
+		var cmd tea.Cmd
+		m.countdown, cmd = m.countdown.Update(msg)
+		return m, cmd
+
+	case tui.PreflightResultMsg:
+		m.steps[flashStepPreflight-1].State = tui.StepSuccess
+		if !msg.Passed {
+			m.steps[flashStepPreflight-1].State = tui.StepFailed
+			m.steps[flashStepPreflight-1].Error = "Failed: " + msg.Failed
+			m.Err = fmt.Errorf("pre-flight check failed: %s", msg.Failed)
+			m.done = true
+			return m, tea.Quit
+		}
+		// Move to danger confirm
+		m.steps[flashStepConfirm-1].State = tui.StepRunning
+		m.phaseState = flashStateDangerConfirm
+		m.dangerConfirm = tui.NewDangerConfirm(
+			"You are about to flash modified firmware to the Dreame X40 Ultra.\n"+
+				"This will defeat secure boot and install Valetudo-compatible firmware.\n"+
+				"Interruption after toc1 flash may require professional repair.\n\n"+
+				"The hardware watchdog gives ~160 seconds to complete all flash commands.",
+			"FLASH",
+		)
+		return m, m.dangerConfirm.Init()
+
+	case tui.PromptResultMsg:
+		switch m.phaseState {
+		case flashStateDangerConfirm:
+			m.steps[flashStepConfirm-1].State = tui.StepSuccess
+			if !msg.Confirmed {
+				m.steps[flashStepConfirm-1].State = tui.StepFailed
+				m.steps[flashStepConfirm-1].Error = "Aborted by user"
+				m.Err = fmt.Errorf("flash aborted by user")
+				m.done = true
+				return m, tea.Quit
+			}
+			// Show FEL instructions
+			m.steps[flashStepFELInstructions-1].State = tui.StepRunning
+			m.phaseState = flashStateWaitingFEL
+			m.prompt = tui.NewContinuePrompt("Press Enter when ready...")
+			return m, nil
+
+		case flashStateWaitingFEL:
+			m.steps[flashStepFELInstructions-1].State = tui.StepSuccess
+			m.phaseState = flashStateRunning
+			return m, m.runStep(flashStepVerifyFEL)
+
+		case flashStateRetryFEL:
+			if msg.Confirmed {
+				m.felError = ""
+				m.phaseState = flashStateRunning
+				return m, m.runStep(flashStepVerifyFEL)
+			}
+			m.steps[flashStepVerifyFEL-1].State = tui.StepFailed
+			m.steps[flashStepVerifyFEL-1].Error = "FEL verification aborted by user"
+			m.Err = fmt.Errorf("FEL verification aborted by user")
+			m.done = true
+			return m, tea.Quit
+		}
+
+	case flashFELFailedMsg:
+		m.felError = msg.err.Error()
+		m.phaseState = flashStateRetryFEL
+		m.prompt = tui.NewYesNoPrompt("Retry FEL verification?")
+		return m, nil
+
+	case tui.FlashStepMsg:
+		if msg.Err != nil {
+			m.flashErr = msg.Err
+			m.countdown.Stop()
+			m.steps[flashStepFlashSequence-1].State = tui.StepFailed
+			m.steps[flashStepFlashSequence-1].Error = msg.Err.Error()
+			m.Err = msg.Err
+			m.done = true
+			// DO NOT quit — show recovery info
+			return m, nil
+		}
+		m.flashDone[m.flashStep] = true
+		m.flashStep++
+		if m.flashStep >= len(m.flashCmds) {
+			// All flash commands done!
+			m.countdown.Stop()
+			m.steps[flashStepFlashSequence-1].State = tui.StepSuccess
+			m.phaseState = flashStateRunning
+			return m, m.runStep(flashStepReboot)
+		}
+		return m, m.runFlashSubStep()
+
+	case tui.StepCompleteMsg:
+		idx := msg.StepID - 1
+		if msg.Err != nil {
+			m.steps[idx].State = tui.StepFailed
+			m.steps[idx].Error = msg.Err.Error()
+			m.Err = msg.Err
+			m.done = true
+			return m, tea.Quit
+		}
+
+		m.steps[idx].State = tui.StepSuccess
+
+		switch msg.StepID {
+		case flashStepLoadState:
+			if state, ok := msg.Result.(*workspace.State); ok {
+				m.state = state
+			}
+			return m, m.runStep(flashStepUnpackZip)
+
+		case flashStepReadCheck:
+			if val, ok := msg.Result.(string); ok {
+				m.checkValue = val
+			}
+			// Start preflight
+			m.steps[flashStepPreflight-1].State = tui.StepRunning
+			m.phaseState = flashStatePreflight
+			m.preflight = tui.NewPreflight([]string{
+				"Robot is docked in its base station",
+				"Robot is charging (LED indicates charging)",
+				"USB cable is connected from breakout PCB to this computer",
+				"OTG ID Jumper on breakout PCB is NOT set",
+				"You have read and understood the full flashing procedure",
+			})
+			return m, m.preflight.Init()
+
+		case flashStepBootFastboot:
+			// Begin flash sequence
+			return m, m.beginFlashSequence()
+
+		case flashStepReboot:
+			return m, m.runStep(flashStepSaveState)
+
+		case flashStepSaveState:
+			m.done = true
+			return m, tea.Quit
+
+		default:
+			nextStep := msg.StepID + 1
+			if nextStep > totalFlashSteps {
+				m.done = true
+				return m, tea.Quit
+			}
+			return m, m.runStep(nextStep)
+		}
+	}
+
+	return m, nil
+}
+
+func (m FlashModel) View() tea.View {
+	var b strings.Builder
+
+	b.WriteString("\n")
+	b.WriteString(tui.StyleBanner.Render("PHASE 2: FLASH (DANGER ZONE)"))
+	b.WriteString("\n\n")
+
+	for i := range m.steps {
+		b.WriteString(m.steps[i].View())
+		b.WriteString("\n")
+	}
+
+	// Show config/check values when available
+	if m.checkValue != "" && m.configVal != "" {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleInfo.Render(fmt.Sprintf("  Config value (from recon): %s", m.configVal)) + "\n")
+		b.WriteString(tui.StyleInfo.Render(fmt.Sprintf("  Check value (from zip):    %s", m.checkValue)) + "\n")
+	}
+
+	// Preflight checklist
+	if m.phaseState == flashStatePreflight {
+		b.WriteString("\n")
+		b.WriteString(m.preflight.View())
+		b.WriteString("\n")
+	}
+
+	// Danger confirmation
+	if m.phaseState == flashStateDangerConfirm {
+		b.WriteString("\n")
+		b.WriteString(m.dangerConfirm.View())
+		b.WriteString("\n")
+	}
+
+	// FEL instructions
+	if m.phaseState == flashStateWaitingFEL {
+		b.WriteString("\n")
+		instructions := tui.NewInstructions("PHYSICAL STEPS TO ENTER FEL MODE", felInstructions)
+		b.WriteString(instructions.View())
+		b.WriteString("\n")
+		b.WriteString(m.prompt.View())
+		b.WriteString("\n")
+	}
+
+	// FEL retry
+	if m.phaseState == flashStateRetryFEL {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleError.Render(tui.IconCross+" FEL verification failed: "+m.felError) + "\n")
+		b.WriteString(m.prompt.View())
+		b.WriteString("\n")
+	}
+
+	// Flash sequence progress
+	if m.phaseState == flashStateFlashing && m.flashCmds != nil {
+		b.WriteString("\n")
+		b.WriteString(m.countdown.View())
+		b.WriteString("\n\n")
+
+		for i, cmd := range m.flashCmds {
+			prefix := fmt.Sprintf("  [%d/%d]", i+1, len(m.flashCmds))
+			if i < m.flashStep {
+				b.WriteString(tui.StyleSuccess.Render(prefix+" "+cmd.Label+" "+tui.IconCheck) + "\n")
+			} else if i == m.flashStep {
+				if m.flashErr != nil {
+					b.WriteString(tui.StyleError.Render(prefix+" "+cmd.Label+" "+tui.IconCross) + "\n")
+				} else {
+					b.WriteString(tui.StyleWarn.Render(prefix+" "+cmd.Label+" ⟳ running...") + "\n")
+				}
+			} else {
+				b.WriteString(tui.StyleDim.Render(prefix+" "+cmd.Label) + "\n")
+			}
+		}
+
+		if m.ctrlcWarn {
+			b.WriteString("\n")
+			b.WriteString(tui.StyleError.Render("⚠ CANNOT INTERRUPT — DEVICE WILL BRICK") + "\n")
+		}
+	}
+
+	// Flash failure recovery info
+	if m.flashErr != nil {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleDangerBox.Render(
+			"FLASH FAILED\n\n"+
+				m.flashErr.Error()+"\n\n"+
+				"DO NOT PANIC. Power off the robot (hold power 15s).\n"+
+				"The robot may still be recoverable. Re-read the rooting guide.") + "\n")
+		b.WriteString("\n")
+		b.WriteString(tui.StyleDim.Render("Press q to exit.") + "\n")
+	}
+
+	// Success
+	if m.done && m.Err == nil {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleBanner.Render("FLASH COMPLETE — SUCCESS!"))
+		b.WriteString("\n\n")
+		b.WriteString(tui.StyleSuccess.Render(tui.IconCheck+" Firmware has been flashed successfully.") + "\n")
+		b.WriteString(tui.StyleInfo.Render("The robot should now reboot with Valetudo-compatible firmware.") + "\n")
+		b.WriteString(tui.StyleInfo.Render("Next step: dreame-root install") + "\n")
+	}
+
+	if m.Err != nil && m.flashErr == nil {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleError.Render("Error: "+m.Err.Error()) + "\n")
+	}
+
+	return tea.View{Content: b.String(), AltScreen: m.altScreen}
+}
+
+func (m *FlashModel) beginFlashSequence() tea.Cmd {
+	m.flashCmds = []flashCmd{
+		{Label: "fastboot getvar config", Args: []string{"getvar", "config"}},
+		{Label: fmt.Sprintf("fastboot oem dust %s", m.checkValue), Args: []string{"oem", "dust", m.checkValue}},
+		{Label: "fastboot oem prep", Args: []string{"oem", "prep"}},
+		{Label: "fastboot flash toc1 toc1.img", Args: []string{"flash", "toc1", "toc1.img"}},
+		{Label: "fastboot flash boot1 boot.img", Args: []string{"flash", "boot1", "boot.img"}},
+		{Label: "fastboot flash rootfs1 rootfs.img", Args: []string{"flash", "rootfs1", "rootfs.img"}},
+		{Label: "fastboot flash boot2 boot.img", Args: []string{"flash", "boot2", "boot.img"}},
+		{Label: "fastboot flash rootfs2 rootfs.img", Args: []string{"flash", "rootfs2", "rootfs.img"}},
+	}
+	m.flashDone = make([]bool, len(m.flashCmds))
+	m.flashStep = 0
+	m.phaseState = flashStateFlashing
+	m.steps[flashStepFlashSequence-1].State = tui.StepRunning
+
+	return tea.Batch(m.countdown.Start(), m.runFlashSubStep())
+}
+
+func (m FlashModel) runFlashSubStep() tea.Cmd {
+	cmd := m.flashCmds[m.flashStep]
+	return func() tea.Msg {
+		runner := exec.NewRunner(m.log)
+		fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
+		ctx := context.Background()
+
+		// First command (getvar) uses GetVar, rest use RunChecked
+		if cmd.Args[0] == "getvar" {
+			val, err := fb.GetVar(ctx, cmd.Args[1])
+			if err != nil {
+				return tui.FlashStepMsg{Command: cmd.Label, Err: err}
+			}
+			return tui.FlashStepMsg{Command: cmd.Label, Success: true, Output: val}
+		}
+
+		_, err := fb.RunChecked(ctx, cmd.Args...)
+		if err != nil {
+			return tui.FlashStepMsg{Command: cmd.Label, Err: err}
+		}
+		return tui.FlashStepMsg{Command: cmd.Label, Success: true}
+	}
+}
+
+func (m FlashModel) runStep(stepID int) tea.Cmd {
+	idx := stepID - 1
+	m.steps[idx].State = tui.StepRunning
+
+	switch stepID {
+	case flashStepLoadState:
+		return func() tea.Msg {
+			state, err := workspace.LoadState(m.ws.StatePath())
+			if err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("load state: %w", err)}
+			}
+			if !state.IsPhaseComplete("recon") {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("recon phase not complete. Run 'dreame-root recon' first")}
+			}
+			return tui.StepCompleteMsg{StepID: stepID, Result: state}
+		}
+
+	case flashStepUnpackZip:
+		return func() tea.Msg {
+			if _, err := os.Stat(m.zipPath); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip file not found: %s", m.zipPath)}
+			}
+			if err := unpackZip(m.zipPath, m.ws.DustbuilderDir()); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("unpack zip: %w", err)}
+			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+
+	case flashStepVerifyFiles:
+		return func() tea.Msg {
+			for _, f := range expectedFlashFiles {
+				p := m.ws.Path("dustbuilder", f)
+				if _, err := os.Stat(p); err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("missing required file: %s (is this the correct dustbuilder zip?)", f)}
+				}
+			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+
+	case flashStepReadCheck:
+		return func() tea.Msg {
+			checkData, err := os.ReadFile(m.ws.Path("dustbuilder", "check.txt"))
+			if err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
+			}
+			checkValue := strings.TrimSpace(string(checkData))
+			if m.state != nil {
+				m.state.Files.CheckValue = checkValue
+				m.configVal = m.state.ConfigValue
+			}
+			return tui.StepCompleteMsg{StepID: stepID, Result: checkValue}
+		}
+
+	case flashStepVerifyFEL:
+		return func() tea.Msg {
+			runner := exec.NewRunner(m.log)
+			fel := exec.NewFEL(runner)
+			ctx := context.Background()
+			if err := fel.Verify(ctx); err != nil {
+				return flashFELFailedMsg{err: err}
+			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+
+	case flashStepBootFastboot:
+		return func() tea.Msg {
+			runner := exec.NewRunner(m.log)
+			fel := exec.NewFEL(runner)
+			fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
+			ctx := context.Background()
+			fsblPath := m.ws.Path("dustbuilder", "fsbl.bin")
+			payloadPath := m.ws.Path("dustbuilder", "payload.bin")
+			if err := fel.BootToFastboot(ctx, fsblPath, payloadPath, fb); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("boot to fastboot: %w", err)}
+			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+
+	case flashStepReboot:
+		return func() tea.Msg {
+			runner := exec.NewRunner(m.log)
+			fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
+			ctx := context.Background()
+			if err := fb.Reboot(ctx); err != nil {
+				// Non-fatal — robot may reboot on its own
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+
+	case flashStepSaveState:
+		return func() tea.Msg {
+			if m.state == nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("no state loaded")}
+			}
+			if err := m.state.CompletePhase("flash"); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("complete phase: %w", err)}
+			}
+			if err := m.state.Save(m.ws.StatePath()); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("save state: %w", err)}
+			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+	}
+
+	return nil
+}
+
+// flashFELFailedMsg triggers retry prompt in flash phase.
+type flashFELFailedMsg struct {
+	err error
+}
+
+func unpackZip(zipPath, destDir string) error {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("open zip: %w", err)
+	}
+	defer r.Close()
+
+	for _, f := range r.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := filepath.Base(f.Name)
+		destPath := filepath.Join(destDir, name)
+
+		rc, err := f.Open()
+		if err != nil {
+			return fmt.Errorf("open %s in zip: %w", f.Name, err)
+		}
+
+		out, err := os.Create(destPath)
+		if err != nil {
+			rc.Close()
+			return fmt.Errorf("create %s: %w", destPath, err)
+		}
+
+		if _, err := io.Copy(out, rc); err != nil {
+			out.Close()
+			rc.Close()
+			return fmt.Errorf("extract %s: %w", f.Name, err)
+		}
+
+		out.Close()
+		rc.Close()
+	}
+
+	return nil
+}

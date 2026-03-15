@@ -3,9 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 
 	"dreame-root/cmd"
 	"dreame-root/internal/logger"
@@ -16,6 +14,7 @@ import (
 
 func main() {
 	var workspacePath string
+	var noAltScreen bool
 
 	rootCmd := &cobra.Command{
 		Use:   "dreame-root",
@@ -35,15 +34,16 @@ and fastboot commands with safety gates.`,
 
 	rootCmd.PersistentFlags().StringVar(&workspacePath, "workspace", defaultWorkspace,
 		"workspace directory path")
+	rootCmd.PersistentFlags().BoolVar(&noAltScreen, "no-alt-screen", false,
+		"disable alt-screen mode (useful for VHS recording)")
 
-	// Shared state created in PersistentPreRun and passed via context-like closure
+	// Shared state created in PersistentPreRun and passed via closure
 	var ws *workspace.Workspace
 	var log *logger.Logger
 
 	rootCmd.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
 		ws = workspace.New(workspacePath)
 
-		// Only initialize logger if workspace exists or we're running prep
 		if ws.Exists() {
 			var err error
 			log, err = logger.New(ws.LogsDir())
@@ -62,25 +62,21 @@ and fastboot commands with safety gates.`,
 		return nil
 	}
 
-	// Signal handling for graceful cleanup
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		fmt.Fprintln(os.Stderr, "\nInterrupted. Cleaning up...")
-		if log != nil {
-			log.Close()
-		}
-		os.Exit(1)
-	}()
+	// Deps closure returns workspace, logger, and alt-screen preference
+	deps3 := func() (*workspace.Workspace, *logger.Logger, bool) {
+		return ws, log, !noAltScreen
+	}
+	deps2 := func() (*workspace.Workspace, *logger.Logger) {
+		return ws, log
+	}
 
-	// Register subcommands — each gets workspace and logger via closure
-	rootCmd.AddCommand(cmd.NewPrepCmd(func() (*workspace.Workspace, *logger.Logger) { return ws, log }))
-	rootCmd.AddCommand(cmd.NewReconCmd(func() (*workspace.Workspace, *logger.Logger) { return ws, log }))
-	rootCmd.AddCommand(cmd.NewFlashCmd(func() (*workspace.Workspace, *logger.Logger) { return ws, log }))
-	rootCmd.AddCommand(cmd.NewInstallCmd(func() (*workspace.Workspace, *logger.Logger) { return ws, log }))
-	rootCmd.AddCommand(cmd.NewSnapshotCmd(func() (*workspace.Workspace, *logger.Logger) { return ws, log }))
-	rootCmd.AddCommand(cmd.NewStatusCmd(func() (*workspace.Workspace, *logger.Logger) { return ws, log }))
+	// Register subcommands
+	rootCmd.AddCommand(cmd.NewPrepCmd(deps3))
+	rootCmd.AddCommand(cmd.NewReconCmd(deps3))
+	rootCmd.AddCommand(cmd.NewFlashCmd(deps3))
+	rootCmd.AddCommand(cmd.NewInstallCmd(deps3))
+	rootCmd.AddCommand(cmd.NewSnapshotCmd(deps2))
+	rootCmd.AddCommand(cmd.NewStatusCmd(deps2))
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)

@@ -1,4 +1,4 @@
-package safety
+package tui
 
 import (
 	"fmt"
@@ -18,7 +18,6 @@ func RequireRoot() error {
 // DetectVM checks if running inside a virtual machine.
 // Returns a warning message if VM is detected, empty string if not.
 func DetectVM() string {
-	// Check systemd-detect-virt
 	out, err := exec.Command("systemd-detect-virt").Output()
 	if err == nil {
 		result := strings.TrimSpace(string(out))
@@ -27,7 +26,6 @@ func DetectVM() string {
 		}
 	}
 
-	// Check /proc/cpuinfo for hypervisor flag
 	data, err := os.ReadFile("/proc/cpuinfo")
 	if err == nil && strings.Contains(string(data), "hypervisor") {
 		return "Hypervisor CPU flag detected. USB passthrough in VMs causes timing issues. Use native hardware."

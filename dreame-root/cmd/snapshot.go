@@ -6,7 +6,7 @@ import (
 
 	"dreame-root/internal/exec"
 	"dreame-root/internal/logger"
-	"dreame-root/internal/ui"
+	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 
 	"github.com/spf13/cobra"
@@ -27,9 +27,10 @@ func NewSnapshotCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.C
 			log := mustInitLogger(ws)
 			runner := exec.NewRunner(log)
 
-			ui.Header("SNAPSHOT")
-			ui.Info("Source:      %s", ws.Base)
-			ui.Info("Destination: %s", dest)
+			fmt.Println()
+			fmt.Println(tui.StyleBold.Render("SNAPSHOT"))
+			fmt.Println(tui.StyleInfo.Render(fmt.Sprintf("  Source:      %s", ws.Base)))
+			fmt.Println(tui.StyleInfo.Render(fmt.Sprintf("  Destination: %s", dest)))
 			fmt.Println()
 
 			// Ensure source path ends with / for rsync semantics
@@ -46,7 +47,7 @@ func NewSnapshotCmd(deps func() (*workspace.Workspace, *logger.Logger)) *cobra.C
 				return fmt.Errorf("rsync failed (exit %d): %s", res.ExitCode, res.Stderr)
 			}
 
-			ui.Success("Snapshot complete: %s → %s", ws.Base, dest)
+			fmt.Println(tui.StyleSuccess.Render(fmt.Sprintf("%s Snapshot complete: %s → %s", tui.IconCheck, ws.Base, dest)))
 			return nil
 		},
 	}

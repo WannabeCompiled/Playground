@@ -1,0 +1,125 @@
+package exec
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// FastbootError is returned when a fastboot command fails to return OKAY.
+type FastbootError struct {
+	Command string
+	Output  string
+}
+
+func (e *FastbootError) Error() string {
+	return fmt.Sprintf("fastboot command failed: %s\nOutput:\n%s\n\n"+
+		"ACTION REQUIRED: Stop immediately. Power off the robot (hold power 15s). "+
+		"Do NOT attempt to continue. Re-read the flashing instructions before retrying.",
+		e.Command, e.Output)
+}
+
+// Fastboot provides fastboot-specific operations with safety checks.
+type Fastboot struct {
+	runner *Runner
+	dir    string // working directory for file-relative commands
+}
+
+// NewFastboot creates a Fastboot runner.
+func NewFastboot(runner *Runner, workDir string) *Fastboot {
+	return &Fastboot{runner: runner, dir: workDir}
+}
+
+// RunChecked executes a fastboot command and verifies the output contains "OKAY".
+// Fastboot prints most output to stderr, so both streams are checked.
+func (f *Fastboot) RunChecked(ctx context.Context, args ...string) (*Result, error) {
+	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", args...)
+	if err != nil {
+		return nil, fmt.Errorf("fastboot %s: %w", strings.Join(args, " "), err)
+	}
+
+	combined := res.Stdout + "\n" + res.Stderr
+	if res.ExitCode != 0 || containsFailed(combined) || !containsOkay(combined) {
+		return res, &FastbootError{
+			Command: "fastboot " + strings.Join(args, " "),
+			Output:  strings.TrimSpace(combined),
+		}
+	}
+
+	return res, nil
+}
+
+// RunUnchecked executes a fastboot command without checking for OKAY.
+// Used for commands like "fastboot devices" that don't return OKAY.
+func (f *Fastboot) RunUnchecked(ctx context.Context, args ...string) (*Result, error) {
+	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", args...)
+	if err != nil {
+		return nil, fmt.Errorf("fastboot %s: %w", strings.Join(args, " "), err)
+	}
+	return res, nil
+}
+
+// GetVar runs "fastboot getvar <name>" and returns the value.
+func (f *Fastboot) GetVar(ctx context.Context, name string) (string, error) {
+	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", "getvar", name)
+	if err != nil {
+		return "", fmt.Errorf("fastboot getvar %s: %w", name, err)
+	}
+
+	// fastboot prints getvar results to stderr in format: "name: value"
+	combined := res.Stdout + "\n" + res.Stderr
+	for _, line := range strings.Split(combined, "\n") {
+		line = strings.TrimSpace(line)
+		prefix := name + ":"
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix)), nil
+		}
+	}
+
+	return "", fmt.Errorf("could not parse %s value from output: %s", name, combined)
+}
+
+// GetStaged runs "fastboot get_staged <outputPath>" to download data from the device.
+func (f *Fastboot) GetStaged(ctx context.Context, outputPath string) (*Result, error) {
+	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", "get_staged", outputPath)
+	if err != nil {
+		return nil, fmt.Errorf("fastboot get_staged: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return res, &FastbootError{
+			Command: "fastboot get_staged " + outputPath,
+			Output:  res.Stdout + "\n" + res.Stderr,
+		}
+	}
+	return res, nil
+}
+
+// Reboot sends the reboot command.
+func (f *Fastboot) Reboot(ctx context.Context) error {
+	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", "reboot")
+	if err != nil {
+		return fmt.Errorf("fastboot reboot: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("fastboot reboot failed: %s", res.Stderr)
+	}
+	return nil
+}
+
+// Devices runs "fastboot devices" and returns true if a device is found.
+func (f *Fastboot) Devices(ctx context.Context) (bool, error) {
+	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", "devices")
+	if err != nil {
+		return false, fmt.Errorf("fastboot devices: %w", err)
+	}
+	combined := strings.TrimSpace(res.Stdout + res.Stderr)
+	return combined != "" && strings.Contains(combined, "fastboot"), nil
+}
+
+func containsOkay(s string) bool {
+	return strings.Contains(strings.ToUpper(s), "OKAY")
+}
+
+func containsFailed(s string) bool {
+	return strings.Contains(strings.ToUpper(s), "FAILED")
+}

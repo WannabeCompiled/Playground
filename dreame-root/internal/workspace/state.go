@@ -1,8 +1,11 @@
 package workspace
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -111,6 +114,27 @@ func (s *State) CompletePhase(phase string) error {
 		return fmt.Errorf("unknown phase: %s", phase)
 	}
 	return nil
+}
+
+// ComputeFileInfo populates a FileInfo with path, size, and SHA256 hash.
+func ComputeFileInfo(filePath, relPath string) (FileInfo, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return FileInfo{}, fmt.Errorf("open %s: %w", filePath, err)
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return FileInfo{}, fmt.Errorf("hash %s: %w", filePath, err)
+	}
+
+	return FileInfo{
+		Path:   relPath,
+		Size:   size,
+		SHA256: hex.EncodeToString(h.Sum(nil)),
+	}, nil
 }
 
 // IsPhaseComplete checks if a phase has been completed.

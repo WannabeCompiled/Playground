@@ -15,7 +15,7 @@ import (
 	"dreame-root/internal/workspace"
 )
 
-const totalReconSteps = 15
+const totalReconSteps = 16
 
 // Recon step IDs.
 const (
@@ -32,6 +32,7 @@ const (
 	reconStepSampleDustx102
 	reconStepPackageZip
 	reconStepCopyBackup
+	reconStepReboot
 	reconStepNextSteps
 	reconStepSaveState
 )
@@ -58,11 +59,12 @@ type ReconModel struct {
 	Err     error
 	done    bool
 
-	phaseState  reconPhaseState
-	prompt      tui.PromptModel
-	configValue string
-	felError    string
-	nextSteps   string
+	phaseState      reconPhaseState
+	prompt          tui.PromptModel
+	configValue     string
+	felError        string
+	nextSteps       string
+	dustVersionWarn string
 }
 
 // NewReconModel creates a new recon phase model.
@@ -81,6 +83,7 @@ func NewReconModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool) 
 		"Sampling data (dustx102.bin, ~400MB)",
 		"Packaging samples zip",
 		"Copying samples zip to backups",
+		"Rebooting robot",
 		"Recon complete!",
 		"Saving state",
 	}
@@ -187,6 +190,12 @@ func (m ReconModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// FEL verified, boot to fastboot
 			return m, m.runStep(reconStepBootFastboot)
 
+		case reconStepDustVersion:
+			if warn, ok := msg.Result.(string); ok && warn != "" {
+				m.dustVersionWarn = warn
+			}
+			return m, m.runStep(reconStepConfigValue)
+
 		case reconStepConfigValue:
 			if val, ok := msg.Result.(string); ok {
 				m.configValue = val
@@ -228,7 +237,11 @@ func (m ReconModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
   8. If config value is rejected, upload samples zip to:
      https://check.builder.dontvacuum.me/
 
-  Samples zip location: %s`, msg.configVal, zipPath)
+  Samples zip location: %s
+
+  IMPORTANT: If running from Debian Live (RAM-based), save your workspace
+  before shutting down:
+    dreame-root snapshot /mnt/<usb-drive>/`, msg.configVal, zipPath)
 		m.phaseState = reconStateShowNextSteps
 		m.prompt = tui.NewContinuePrompt("Press Enter to save and finish...")
 		return m, nil
@@ -269,6 +282,12 @@ func (m ReconModel) View() tea.View {
 		b.WriteString(tui.StyleError.Render(tui.IconCross+" FEL verification failed: "+m.felError) + "\n")
 		b.WriteString(m.prompt.View())
 		b.WriteString("\n")
+	}
+
+	// Show dust version warning if applicable
+	if m.dustVersionWarn != "" {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleWarn.Render(tui.IconWarning + " " + m.dustVersionWarn) + "\n")
 	}
 
 	// Show config value banner when available
@@ -367,8 +386,8 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 			ctx := context.Background()
 			dustVer, err := fb.GetVar(ctx, "dustversion")
 			if err != nil {
-				// Non-fatal, just warn
-				return tui.StepCompleteMsg{StepID: stepID}
+				// Non-fatal but warn the user
+				return tui.StepCompleteMsg{StepID: stepID, Result: "Could not read dust version: " + err.Error()}
 			}
 			if m.state != nil {
 				m.state.DustVersion = dustVer
@@ -433,15 +452,24 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 			if err := os.WriteFile(backupZipPath, data, 0o644); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("write backup zip: %w", err)}
 			}
-			// Update state with file info
-			info, err := os.Stat(zipPath)
-			if err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("stat samples zip: %w", err)}
-			}
+			// Update state with file info including SHA256
 			if m.state != nil {
-				m.state.Files.SamplesZip.Path = "samples/dreame_x40ultra_samples.zip"
-				m.state.Files.SamplesZip.Size = info.Size()
+				fi, err := workspace.ComputeFileInfo(zipPath, "samples/dreame_x40ultra_samples.zip")
+				if err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("compute file info: %w", err)}
+				}
+				m.state.Files.SamplesZip = fi
 			}
+			return tui.StepCompleteMsg{StepID: stepID}
+		}
+
+	case reconStepReboot:
+		return func() tea.Msg {
+			runner := exec.NewRunner(m.log)
+			fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+			ctx := context.Background()
+			// Non-fatal — robot may already be rebooting or user powers off manually
+			fb.Reboot(ctx)
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 

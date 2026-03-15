@@ -56,6 +56,7 @@ type PrepModel struct {
 	spinner     spinner.Model
 	state       *workspace.State
 	vmWarning   string
+	fsWarning   string
 	Err         error
 	done        bool
 }
@@ -128,8 +129,13 @@ func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Handle step-specific results
 		switch msg.StepID {
 		case prepStepSafety:
-			if warning, ok := msg.Result.(string); ok && warning != "" {
-				m.vmWarning = warning
+			if result, ok := msg.Result.(prepSafetyResult); ok {
+				m.vmWarning = result.vmWarn
+				m.fsWarning = result.fsWarn
+			}
+		case prepStepVerifyTools:
+			if state, ok := msg.Result.(*workspace.State); ok {
+				m.state = state
 			}
 		}
 
@@ -154,6 +160,12 @@ func (m PrepModel) View() tea.View {
 
 	for i := range m.steps {
 		b.WriteString(m.steps[i].View())
+		b.WriteString("\n")
+	}
+
+	if m.fsWarning != "" {
+		b.WriteString("\n")
+		b.WriteString(tui.StyleDangerBox.Render(tui.IconWarning + " " + m.fsWarning))
 		b.WriteString("\n")
 	}
 
@@ -190,15 +202,24 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			vmWarn := tui.DetectVM()
+			fsWarn := tui.DetectEphemeralFS(m.ws.Base)
 			if err := tui.CheckUSBControllers(); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
-			return tui.StepCompleteMsg{StepID: stepID, Result: vmWarn}
+			return tui.StepCompleteMsg{StepID: stepID, Result: prepSafetyResult{vmWarn: vmWarn, fsWarn: fsWarn}}
 		}
 
 	case prepStepPackages:
 		return func() tea.Msg {
 			runner := exec.NewRunner(m.log)
+			// Update package lists first (essential on Debian Live where lists may be stale)
+			updateRes, err := runner.Run(context.Background(), "apt-get", "update", "-y")
+			if err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("apt-get update: %w", err)}
+			}
+			if updateRes.ExitCode != 0 {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("apt-get update failed: %s", updateRes.Stderr)}
+			}
 			packages := []string{"sunxi-tools", "android-sdk-platform-tools", "zip", "unzip", "wget", "curl", "openssh-client"}
 			args := append([]string{"install", "-y"}, packages...)
 			res, err := runner.Run(context.Background(), "apt-get", args...)
@@ -234,7 +255,6 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 			}
 			state.ToolVersions.Fastboot = firstLine(strings.TrimSpace(fbRes.Stdout))
 
-			m.state = state
 			return tui.StepCompleteMsg{StepID: stepID, Result: state}
 		}
 
@@ -328,9 +348,14 @@ Created by dreame-root prep.
 
 	case prepStepSave:
 		return func() tea.Msg {
-			state, err := workspace.LoadState(m.ws.StatePath())
-			if err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: err}
+			state := m.state
+			if state == nil {
+				// Fallback: load from disk if state wasn't captured
+				var err error
+				state, err = workspace.LoadState(m.ws.StatePath())
+				if err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("load state: %w", err)}
+				}
 			}
 			state.RobotModel = "dreame.vacuum.r2338"
 			if err := state.CompletePhase("prep"); err != nil {
@@ -344,6 +369,12 @@ Created by dreame-root prep.
 	}
 
 	return nil
+}
+
+// prepSafetyResult carries results from the safety check step.
+type prepSafetyResult struct {
+	vmWarn string
+	fsWarn string
 }
 
 func firstLine(s string) string {

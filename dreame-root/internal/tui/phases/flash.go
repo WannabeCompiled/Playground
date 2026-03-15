@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -75,14 +77,15 @@ type FlashModel struct {
 	felError      string
 
 	// Flash sequence state
-	checkValue string
-	configVal  string
-	countdown  tui.CountdownModel
-	flashCmds  []flashCmd
-	flashStep  int
-	flashDone  []bool // which sub-commands completed
-	flashErr   error
-	ctrlcWarn  bool // show ctrl+c warning briefly
+	checkValue  string
+	configVal   string
+	countdown   tui.CountdownModel
+	flashCmds   []flashCmd
+	flashStep   int
+	flashDone   []bool // which sub-commands completed
+	flashErr    error
+	ctrlcWarn   bool // show ctrl+c warning briefly
+	sigBlocked  chan os.Signal // non-nil while signals are blocked during flash
 }
 
 // expectedFlashFiles are the files that must be present in the dustbuilder zip.
@@ -247,6 +250,7 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Err != nil {
 			m.flashErr = msg.Err
 			m.countdown.Stop()
+			m.unblockSignals()
 			m.steps[flashStepFlashSequence-1].State = tui.StepFailed
 			m.steps[flashStepFlashSequence-1].Error = msg.Err.Error()
 			m.Err = msg.Err
@@ -259,6 +263,7 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.flashStep >= len(m.flashCmds) {
 			// All flash commands done!
 			m.countdown.Stop()
+			m.unblockSignals()
 			m.steps[flashStepFlashSequence-1].State = tui.StepSuccess
 			m.phaseState = flashStateRunning
 			return m, m.runStep(flashStepReboot)
@@ -285,8 +290,9 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.runStep(flashStepUnpackZip)
 
 		case flashStepReadCheck:
-			if val, ok := msg.Result.(string); ok {
-				m.checkValue = val
+			if result, ok := msg.Result.(flashCheckResult); ok {
+				m.checkValue = result.checkValue
+				m.configVal = result.configVal
 			}
 			// Start preflight
 			m.steps[flashStepPreflight-1].State = tui.StepRunning
@@ -448,21 +454,51 @@ func (m *FlashModel) beginFlashSequence() tea.Cmd {
 	m.phaseState = flashStateFlashing
 	m.steps[flashStepFlashSequence-1].State = tui.StepRunning
 
+	// Block SIGINT/SIGTERM during flash to prevent accidental interruption
+	m.sigBlocked = make(chan os.Signal, 1)
+	signal.Notify(m.sigBlocked, syscall.SIGINT, syscall.SIGTERM)
+
 	return tea.Batch(m.countdown.Start(), m.runFlashSubStep())
+}
+
+// unblockSignals restores default signal handling after flash completes.
+func (m *FlashModel) unblockSignals() {
+	if m.sigBlocked != nil {
+		signal.Stop(m.sigBlocked)
+		m.sigBlocked = nil
+	}
 }
 
 func (m FlashModel) runFlashSubStep() tea.Cmd {
 	cmd := m.flashCmds[m.flashStep]
+	// Capture state values needed by the closure (Bubbletea value-type safety)
+	expectedConfig := ""
+	if m.state != nil {
+		expectedConfig = m.state.ConfigValue
+	}
 	return func() tea.Msg {
 		runner := exec.NewRunner(m.log)
 		fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
 		ctx := context.Background()
 
-		// First command (getvar) uses GetVar, rest use RunChecked
+		// First command (getvar config) — verify device identity
 		if cmd.Args[0] == "getvar" {
 			val, err := fb.GetVar(ctx, cmd.Args[1])
 			if err != nil {
 				return tui.FlashStepMsg{Command: cmd.Label, Err: err}
+			}
+			// C1: Verify config matches what was captured during recon
+			if expectedConfig != "" && val != expectedConfig {
+				return tui.FlashStepMsg{
+					Command: cmd.Label,
+					Err: fmt.Errorf(
+						"CONFIG VALUE MISMATCH — WRONG DEVICE OR CHANGED STATE\n"+
+							"  Expected (from recon): %s\n"+
+							"  Got (from device):     %s\n\n"+
+							"The firmware was built for a different config. Do NOT flash.\n"+
+							"Power off the robot (hold power 15s) and verify you have the correct device.",
+						expectedConfig, val),
+				}
 			}
 			return tui.FlashStepMsg{Command: cmd.Label, Success: true, Output: val}
 		}
@@ -505,27 +541,48 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 
 	case flashStepVerifyFiles:
 		return func() tea.Msg {
+			// Minimum expected sizes (conservative — catches 0-byte / corrupt files)
+			minSizes := map[string]int64{
+				"check.txt":  8,             // short hash string
+				"toc1.img":   4 * 1024,      // at least 4 KB
+				"boot.img":   1024 * 1024,   // at least 1 MB
+				"rootfs.img": 10 * 1024 * 1024, // at least 10 MB
+				"fsbl.bin":   1024,           // at least 1 KB
+				"payload.bin": 1024,          // at least 1 KB
+			}
 			for _, f := range expectedFlashFiles {
 				p := m.ws.Path("dustbuilder", f)
-				if _, err := os.Stat(p); err != nil {
+				info, err := os.Stat(p)
+				if err != nil {
 					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("missing required file: %s (is this the correct dustbuilder zip?)", f)}
+				}
+				if minSize, ok := minSizes[f]; ok && info.Size() < minSize {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf(
+						"file %s is too small: %d bytes (expected at least %d bytes). "+
+							"The zip may be corrupt or incomplete — do NOT flash these files", f, info.Size(), minSize)}
 				}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case flashStepReadCheck:
+		// Capture state pointer for closure (Bubbletea value-type safety)
+		state := m.state
 		return func() tea.Msg {
 			checkData, err := os.ReadFile(m.ws.Path("dustbuilder", "check.txt"))
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
 			}
 			checkValue := strings.TrimSpace(string(checkData))
-			if m.state != nil {
-				m.state.Files.CheckValue = checkValue
-				m.configVal = m.state.ConfigValue
+			configVal := ""
+			if state != nil {
+				state.Files.CheckValue = checkValue
+				configVal = state.ConfigValue
 			}
-			return tui.StepCompleteMsg{StepID: stepID, Result: checkValue}
+			return tui.StepCompleteMsg{StepID: stepID, Result: flashCheckResult{
+				checkValue: checkValue,
+				configVal:  configVal,
+			}}
 		}
 
 	case flashStepVerifyFEL:
@@ -581,6 +638,12 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 	}
 
 	return nil
+}
+
+// flashCheckResult carries the check.txt and config values from the read step.
+type flashCheckResult struct {
+	checkValue string
+	configVal  string
 }
 
 // flashFELFailedMsg triggers retry prompt in flash phase.

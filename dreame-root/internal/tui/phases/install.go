@@ -61,8 +61,9 @@ type InstallModel struct {
 	Err     error
 	done    bool
 
-	phaseState installPhaseState
-	prompt     tui.PromptModel
+	phaseState    installPhaseState
+	prompt        tui.PromptModel
+	dangerConfirm tui.DangerConfirmModel
 
 	// httpbridge subprocess
 	httpCmd    *exec.Cmd
@@ -123,9 +124,14 @@ func (m InstallModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.prompt, cmd = m.prompt.Update(msg)
 			return m, cmd
 
-		case installStateRetryConnectivity, installStateRetryBackup:
+		case installStateRetryConnectivity:
 			var cmd tea.Cmd
 			m.prompt, cmd = m.prompt.Update(msg)
+			return m, cmd
+
+		case installStateRetryBackup:
+			var cmd tea.Cmd
+			m.dangerConfirm, cmd = m.dangerConfirm.Update(msg)
 			return m, cmd
 		}
 
@@ -171,10 +177,15 @@ func (m InstallModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.Confirmed {
 				m.phaseState = installStateRunning
 				m.steps[installStepVerifyBackup-1].State = tui.StepSuccess
-				return m, m.runStep(installStepMoveBackup)
+				// Skip move — no backup to move
+				m.steps[installStepMoveBackup-1].State = tui.StepSuccess
+				m.steps[installStepValetudoInstructions-1].State = tui.StepRunning
+				m.phaseState = installStateWaitingValetudo
+				m.prompt = tui.NewContinuePrompt("Press Enter when Valetudo has been installed and robot is rebooting...")
+				return m, nil
 			}
 			m.cleanup()
-			m.Err = fmt.Errorf("backup verification failed")
+			m.Err = fmt.Errorf("backup verification failed — aborted by user")
 			m.done = true
 			return m, tea.Quit
 
@@ -210,8 +221,14 @@ func (m InstallModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case installBackupVerifyMsg:
 		if msg.err != nil {
 			m.phaseState = installStateRetryBackup
-			m.prompt = tui.NewYesNoPrompt("Backup file not found or empty. Continue without verified backup?")
-			return m, nil
+			m.dangerConfirm = tui.NewDangerConfirm(
+				"BACKUP NOT FOUND OR EMPTY\n\n"+
+					"Without a backup, you cannot restore the robot's original configuration\n"+
+					"(Wi-Fi credentials, device ID, cloud tokens) if something goes wrong.\n"+
+					"This is strongly discouraged.",
+				"SKIP",
+			)
+			return m, m.dangerConfirm.Init()
 		}
 		m.steps[installStepVerifyBackup-1].State = tui.StepSuccess
 		return m, m.runStep(installStepMoveBackup)
@@ -333,10 +350,10 @@ func (m InstallModel) View() tea.View {
 		b.WriteString("\n")
 	}
 
-	// Backup retry
+	// Backup retry (requires typed confirmation)
 	if m.phaseState == installStateRetryBackup {
 		b.WriteString("\n")
-		b.WriteString(m.prompt.View())
+		b.WriteString(m.dangerConfirm.View())
 		b.WriteString("\n")
 	}
 
@@ -507,8 +524,10 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
 			if m.state != nil {
-				m.state.Files.BackupTar.Path = "backups/backup.tar"
-				m.state.Files.BackupTar.Size = int64(len(data))
+				fi, err := workspace.ComputeFileInfo(backupDst, "backups/backup.tar")
+				if err == nil {
+					m.state.Files.BackupTar = fi
+				}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}

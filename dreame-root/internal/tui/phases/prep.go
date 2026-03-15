@@ -10,9 +10,8 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 
-	"dreame-root/internal/download"
-	"dreame-root/internal/exec"
 	"dreame-root/internal/logger"
+	"dreame-root/internal/services"
 	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 )
@@ -50,6 +49,7 @@ const (
 type PrepModel struct {
 	ws          *workspace.Workspace
 	log         *logger.Logger
+	svc         *services.Services
 	altScreen   bool
 	currentStep int
 	steps       []tui.StepModel
@@ -62,7 +62,7 @@ type PrepModel struct {
 }
 
 // NewPrepModel creates a new prep phase model.
-func NewPrepModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool) PrepModel {
+func NewPrepModel(ws *workspace.Workspace, svc *services.Services, altScreen bool) PrepModel {
 	labels := []string{
 		"Running safety checks",
 		"Installing system packages",
@@ -85,7 +85,8 @@ func NewPrepModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool) P
 
 	return PrepModel{
 		ws:        ws,
-		log:       log,
+		log:       svc.Logger,
+		svc:       svc,
 		altScreen: altScreen,
 		steps:     steps,
 		spinner:   s,
@@ -155,7 +156,11 @@ func (m PrepModel) View() tea.View {
 	var b strings.Builder
 
 	b.WriteString("\n")
-	b.WriteString(tui.StyleBanner.Render("PHASE 0: PREP"))
+	banner := "PHASE 0: PREP"
+	if m.svc.DryRun {
+		banner += " [DRY RUN]"
+	}
+	b.WriteString(tui.StyleBanner.Render(banner))
 	b.WriteString("\n\n")
 
 	for i := range m.steps {
@@ -197,21 +202,23 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 
 	switch stepID {
 	case prepStepSafety:
+		checker := m.svc.Checker
+		wsBase := m.ws.Base
 		return func() tea.Msg {
-			if err := tui.RequireRoot(); err != nil {
+			if err := checker.RequireRoot(); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
-			vmWarn := tui.DetectVM()
-			fsWarn := tui.DetectEphemeralFS(m.ws.Base)
-			if err := tui.CheckUSBControllers(); err != nil {
+			vmWarn := checker.DetectVM()
+			fsWarn := checker.DetectEphemeralFS(wsBase)
+			if err := checker.CheckUSBControllers(); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			return tui.StepCompleteMsg{StepID: stepID, Result: prepSafetyResult{vmWarn: vmWarn, fsWarn: fsWarn}}
 		}
 
 	case prepStepPackages:
+		runner := m.svc.Runner
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
 			// Update package lists first (essential on Debian Live where lists may be stale)
 			updateRes, err := runner.Run(context.Background(), "apt-get", "update", "-y")
 			if err != nil {
@@ -233,9 +240,10 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case prepStepVerifyTools:
+		runner := m.svc.Runner
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
-			state, err := workspace.LoadState(m.ws.StatePath())
+			state, err := workspace.LoadState(statePath)
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
@@ -267,24 +275,27 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case prepStepStage1:
+		dl := m.svc.Downloader
+		fsblPath := m.ws.Path("stage1", "fsbl_ddr4.bin")
+		stage1Dir := m.ws.Stage1Dir()
 		return func() tea.Msg {
-			fsblPath := m.ws.Path("stage1", "fsbl_ddr4.bin")
-			if download.FileExists(fsblPath, 1000, 0) {
+			if dl.FileExists(fsblPath, 1000, 0) {
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
-			if err := download.ExtractTarGz(context.Background(), stage1URL, m.ws.Stage1Dir(), nil); err != nil {
+			if err := dl.ExtractTarGz(context.Background(), stage1URL, stage1Dir, nil); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case prepStepHttpbridge:
+		dl := m.svc.Downloader
+		path := m.ws.Path("valetudo", "valetudo-helper-httpbridge")
 		return func() tea.Msg {
-			path := m.ws.Path("valetudo", "valetudo-helper-httpbridge")
-			if download.FileExists(path, 1000, 0) {
+			if dl.FileExists(path, 1000, 0) {
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
-			if err := download.File(context.Background(), httpbridgeURL, path, 0, 0, nil); err != nil {
+			if err := dl.File(context.Background(), httpbridgeURL, path, 0, 0, nil); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			if err := os.Chmod(path, 0o755); err != nil {
@@ -294,12 +305,13 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case prepStepValetudo:
+		dl := m.svc.Downloader
+		path := m.ws.Path("valetudo", "valetudo")
 		return func() tea.Msg {
-			path := m.ws.Path("valetudo", "valetudo")
-			if download.FileExists(path, 1000, 0) {
+			if dl.FileExists(path, 1000, 0) {
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
-			if err := download.File(context.Background(), valetudoURL, path, 0, 0, nil); err != nil {
+			if err := dl.File(context.Background(), valetudoURL, path, 0, 0, nil); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			if err := os.Chmod(path, 0o755); err != nil {
@@ -309,11 +321,11 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case prepStepUdev:
+		runner := m.svc.Runner
 		return func() tea.Msg {
 			if err := os.WriteFile(udevRulesPath, []byte(udevRules), 0o644); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
-			runner := exec.NewRunner(m.log)
 			runner.Run(context.Background(), "udevadm", "control", "--reload-rules")
 			runner.Run(context.Background(), "udevadm", "trigger")
 			return tui.StepCompleteMsg{StepID: stepID}

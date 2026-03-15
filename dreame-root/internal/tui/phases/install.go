@@ -14,6 +14,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 
 	"dreame-root/internal/logger"
+	"dreame-root/internal/services"
 	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 )
@@ -53,6 +54,7 @@ const (
 type InstallModel struct {
 	ws        *workspace.Workspace
 	log       *logger.Logger
+	svc       *services.Services
 	altScreen bool
 
 	steps   []tui.StepModel
@@ -73,7 +75,7 @@ type InstallModel struct {
 }
 
 // NewInstallModel creates a new install phase model.
-func NewInstallModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool) InstallModel {
+func NewInstallModel(ws *workspace.Workspace, svc *services.Services, altScreen bool) InstallModel {
 	labels := []string{
 		"Loading state",
 		"Connect to robot's Wi-Fi AP",
@@ -98,7 +100,8 @@ func NewInstallModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool
 
 	return InstallModel{
 		ws:        ws,
-		log:       log,
+		log:       svc.Logger,
+		svc:       svc,
 		altScreen: altScreen,
 		steps:     steps,
 		spinner:   s,
@@ -305,7 +308,11 @@ func (m InstallModel) View() tea.View {
 	var b strings.Builder
 
 	b.WriteString("\n")
-	b.WriteString(tui.StyleBanner.Render("PHASE 3: INSTALL VALETUDO"))
+	banner := "PHASE 3: INSTALL VALETUDO"
+	if m.svc.DryRun {
+		banner += " [DRY RUN]"
+	}
+	b.WriteString(tui.StyleBanner.Render(banner))
 	b.WriteString("\n\n")
 
 	for i := range m.steps {
@@ -442,8 +449,9 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 
 	switch stepID {
 	case installStepLoadState:
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			state, err := workspace.LoadState(m.ws.StatePath())
+			state, err := workspace.LoadState(statePath)
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("load state: %w", err)}
 			}
@@ -454,6 +462,7 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case installStepSetupHttpbridge:
+		valetudoSrc := m.ws.Path("valetudo", "valetudo")
 		return func() tea.Msg {
 			wwwDir := filepath.Join(os.TempDir(), "dreame-httpbridge-www")
 			uploadsDir := filepath.Join(wwwDir, "uploads")
@@ -462,7 +471,6 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 			}
 
 			// Copy valetudo binary to www/
-			valetudoSrc := m.ws.Path("valetudo", "valetudo")
 			valetudoDst := filepath.Join(wwwDir, "valetudo")
 			srcData, err := os.ReadFile(valetudoSrc)
 			if err != nil {
@@ -476,11 +484,17 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case installStepStartHttpbridge:
+		httpbridgePath := m.ws.Path("valetudo", "valetudo-helper-httpbridge")
+		wwwDir := m.wwwDir
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
-			httpbridgePath := m.ws.Path("valetudo", "valetudo-helper-httpbridge")
+			if isDryRun {
+				// In dry-run, skip actually starting httpbridge
+				return installHttpbridgeStartedMsg{cmd: nil, cancel: func() {}}
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			httpCmd := exec.CommandContext(ctx, httpbridgePath)
-			httpCmd.Dir = m.wwwDir
+			httpCmd.Dir = wwwDir
 
 			if err := httpCmd.Start(); err != nil {
 				cancel()
@@ -492,7 +506,11 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case installStepTestConnectivity:
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				return installConnectivityMsg{}
+			}
 			conn, err := net.DialTimeout("tcp", "192.168.5.1:22", 5*time.Second)
 			if err != nil {
 				return installConnectivityMsg{err: err}
@@ -502,8 +520,13 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case installStepVerifyBackup:
+		uploadsDir := m.uploadsDir
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
-			backupSrc := filepath.Join(m.uploadsDir, "backup.tar")
+			if isDryRun {
+				return installBackupVerifyMsg{}
+			}
+			backupSrc := filepath.Join(uploadsDir, "backup.tar")
 			info, err := os.Stat(backupSrc)
 			if err != nil || info.Size() == 0 {
 				return installBackupVerifyMsg{err: fmt.Errorf("backup not found or empty")}
@@ -512,9 +535,11 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case installStepMoveBackup:
+		uploadsDir := m.uploadsDir
+		state := m.state
+		backupDst := m.ws.Path("backups", "backup.tar")
 		return func() tea.Msg {
-			backupSrc := filepath.Join(m.uploadsDir, "backup.tar")
-			backupDst := m.ws.Path("backups", "backup.tar")
+			backupSrc := filepath.Join(uploadsDir, "backup.tar")
 			data, err := os.ReadFile(backupSrc)
 			if err != nil {
 				// Non-fatal
@@ -523,24 +548,26 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 			if err := os.WriteFile(backupDst, data, 0o644); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
-			if m.state != nil {
+			if state != nil {
 				fi, err := workspace.ComputeFileInfo(backupDst, "backups/backup.tar")
 				if err == nil {
-					m.state.Files.BackupTar = fi
+					state.Files.BackupTar = fi
 				}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case installStepSaveState:
+		state := m.state
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			if m.state == nil {
+			if state == nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("no state loaded")}
 			}
-			if err := m.state.CompletePhase("install"); err != nil {
+			if err := state.CompletePhase("install"); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("complete phase: %w", err)}
 			}
-			if err := m.state.Save(m.ws.StatePath()); err != nil {
+			if err := state.Save(statePath); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("save state: %w", err)}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}

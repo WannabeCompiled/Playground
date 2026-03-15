@@ -8,6 +8,22 @@ import (
 	"strings"
 )
 
+// SystemChecker abstracts OS-level safety checks for testability.
+type SystemChecker interface {
+	RequireRoot() error
+	DetectVM() string
+	DetectEphemeralFS(path string) string
+	CheckUSBControllers() error
+}
+
+// RealSystemChecker is the production implementation that checks real system state.
+type RealSystemChecker struct{}
+
+func (RealSystemChecker) RequireRoot() error          { return RequireRoot() }
+func (RealSystemChecker) DetectVM() string             { return DetectVM() }
+func (RealSystemChecker) DetectEphemeralFS(p string) string { return DetectEphemeralFS(p) }
+func (RealSystemChecker) CheckUSBControllers() error   { return CheckUSBControllers() }
+
 // RequireRoot checks that the process is running as root (uid 0).
 func RequireRoot() error {
 	if os.Getuid() != 0 {

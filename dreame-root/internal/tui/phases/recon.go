@@ -11,6 +11,7 @@ import (
 
 	"dreame-root/internal/exec"
 	"dreame-root/internal/logger"
+	"dreame-root/internal/services"
 	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 )
@@ -51,6 +52,7 @@ const (
 type ReconModel struct {
 	ws        *workspace.Workspace
 	log       *logger.Logger
+	svc       *services.Services
 	altScreen bool
 
 	steps   []tui.StepModel
@@ -68,7 +70,7 @@ type ReconModel struct {
 }
 
 // NewReconModel creates a new recon phase model.
-func NewReconModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool) ReconModel {
+func NewReconModel(ws *workspace.Workspace, svc *services.Services, altScreen bool) ReconModel {
 	labels := []string{
 		"Loading state",
 		"Prepare to enter FEL mode",
@@ -97,7 +99,8 @@ func NewReconModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool) 
 
 	return ReconModel{
 		ws:        ws,
-		log:       log,
+		log:       svc.Logger,
+		svc:       svc,
 		altScreen: altScreen,
 		steps:     steps,
 		spinner:   s,
@@ -258,7 +261,11 @@ func (m ReconModel) View() tea.View {
 	var b strings.Builder
 
 	b.WriteString("\n")
-	b.WriteString(tui.StyleBanner.Render("PHASE 1: RECON"))
+	banner := "PHASE 1: RECON"
+	if m.svc.DryRun {
+		banner += " [DRY RUN]"
+	}
+	b.WriteString(tui.StyleBanner.Render(banner))
 	b.WriteString("\n\n")
 
 	for i := range m.steps {
@@ -342,8 +349,9 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 
 	switch stepID {
 	case reconStepLoadState:
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			state, err := workspace.LoadState(m.ws.StatePath())
+			state, err := workspace.LoadState(statePath)
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("load state: %w", err)}
 			}
@@ -354,8 +362,8 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case reconStepVerifyFEL:
+		runner := m.svc.Runner
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
 			fel := exec.NewFEL(runner)
 			ctx := context.Background()
 			if err := fel.Verify(ctx); err != nil {
@@ -366,13 +374,14 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case reconStepBootFastboot:
+		runner := m.svc.Runner
+		samplesDir := m.ws.SamplesDir()
+		fsblPath := m.ws.Path("stage1", "fsbl_ddr4.bin")
+		payloadPath := m.ws.Path("stage1", "payload.bin")
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
 			fel := exec.NewFEL(runner)
-			fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+			fb := exec.NewFastboot(runner, samplesDir)
 			ctx := context.Background()
-			fsblPath := m.ws.Path("stage1", "fsbl_ddr4.bin")
-			payloadPath := m.ws.Path("stage1", "payload.bin")
 			if err := fel.BootToFastboot(ctx, fsblPath, payloadPath, fb); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("boot to fastboot: %w", err)}
 			}
@@ -380,32 +389,36 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case reconStepDustVersion:
+		runner := m.svc.Runner
+		samplesDir := m.ws.SamplesDir()
+		state := m.state
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
-			fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+			fb := exec.NewFastboot(runner, samplesDir)
 			ctx := context.Background()
 			dustVer, err := fb.GetVar(ctx, "dustversion")
 			if err != nil {
 				// Non-fatal but warn the user
 				return tui.StepCompleteMsg{StepID: stepID, Result: "Could not read dust version: " + err.Error()}
 			}
-			if m.state != nil {
-				m.state.DustVersion = dustVer
+			if state != nil {
+				state.DustVersion = dustVer
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case reconStepConfigValue:
+		runner := m.svc.Runner
+		samplesDir := m.ws.SamplesDir()
+		state := m.state
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
-			fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+			fb := exec.NewFastboot(runner, samplesDir)
 			ctx := context.Background()
 			configVal, err := fb.GetVar(ctx, "config")
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("get config value: %w", err)}
 			}
-			if m.state != nil {
-				m.state.ConfigValue = configVal
+			if state != nil {
+				state.ConfigValue = configVal
 			}
 			return tui.StepCompleteMsg{StepID: stepID, Result: configVal}
 		}
@@ -426,11 +439,12 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		return m.runSample(stepID, "dustx102.bin")
 
 	case reconStepPackageZip:
+		runner := m.svc.Runner
+		samplesDir := m.ws.SamplesDir()
+		zipPath := m.ws.Path("samples", "dreame_x40ultra_samples.zip")
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
 			ctx := context.Background()
-			zipPath := m.ws.Path("samples", "dreame_x40ultra_samples.zip")
-			res, err := runner.RunInDir(ctx, m.ws.SamplesDir(), "zip",
+			res, err := runner.RunInDir(ctx, samplesDir, "zip",
 				zipPath, "dustx100.bin", "dustx101.bin", "dustx102.bin")
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip samples: %w", err)}
@@ -442,9 +456,10 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case reconStepCopyBackup:
+		state := m.state
+		zipPath := m.ws.Path("samples", "dreame_x40ultra_samples.zip")
+		backupZipPath := m.ws.Path("backups", "dreame_x40ultra_samples.zip")
 		return func() tea.Msg {
-			zipPath := m.ws.Path("samples", "dreame_x40ultra_samples.zip")
-			backupZipPath := m.ws.Path("backups", "dreame_x40ultra_samples.zip")
 			data, err := os.ReadFile(zipPath)
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read samples zip: %w", err)}
@@ -453,20 +468,21 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("write backup zip: %w", err)}
 			}
 			// Update state with file info including SHA256
-			if m.state != nil {
+			if state != nil {
 				fi, err := workspace.ComputeFileInfo(zipPath, "samples/dreame_x40ultra_samples.zip")
 				if err != nil {
 					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("compute file info: %w", err)}
 				}
-				m.state.Files.SamplesZip = fi
+				state.Files.SamplesZip = fi
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case reconStepReboot:
+		runner := m.svc.Runner
+		samplesDir := m.ws.SamplesDir()
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
-			fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+			fb := exec.NewFastboot(runner, samplesDir)
 			ctx := context.Background()
 			// Non-fatal — robot may already be rebooting or user powers off manually
 			fb.Reboot(ctx)
@@ -474,24 +490,27 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case reconStepNextSteps:
+		state := m.state
 		return func() tea.Msg {
 			configVal := ""
-			if m.state != nil {
-				configVal = m.state.ConfigValue
+			if state != nil {
+				configVal = state.ConfigValue
 			}
 			// Build next steps text — stored in model for View
 			return reconNextStepsMsg{configVal: configVal}
 		}
 
 	case reconStepSaveState:
+		state := m.state
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			if m.state == nil {
+			if state == nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("no state loaded")}
 			}
-			if err := m.state.CompletePhase("recon"); err != nil {
+			if err := state.CompletePhase("recon"); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("complete phase: %w", err)}
 			}
-			if err := m.state.Save(m.ws.StatePath()); err != nil {
+			if err := state.Save(statePath); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("save state: %w", err)}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
@@ -502,13 +521,20 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 }
 
 func (m ReconModel) runSample(stepID int, filename string) tea.Cmd {
+	runner := m.svc.Runner
+	samplesDir := m.ws.SamplesDir()
+	path := m.ws.Path("samples", filename)
+	isDryRun := m.svc.DryRun
 	return func() tea.Msg {
-		runner := exec.NewRunner(m.log)
-		fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+		fb := exec.NewFastboot(runner, samplesDir)
 		ctx := context.Background()
-		path := m.ws.Path("samples", filename)
 		if _, err := fb.GetStaged(ctx, path); err != nil {
 			return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("get_staged %s: %w", filename, err)}
+		}
+		// In dry-run mode, create a placeholder file and skip size verification
+		if isDryRun {
+			os.WriteFile(path, []byte("[dry-run sample data]"), 0o644)
+			return tui.StepCompleteMsg{StepID: stepID}
 		}
 		if err := verifySampleSize(path); err != nil {
 			return tui.StepCompleteMsg{StepID: stepID, Err: err}
@@ -518,9 +544,10 @@ func (m ReconModel) runSample(stepID int, filename string) tea.Cmd {
 }
 
 func (m ReconModel) runOemCommand(stepID int, stage string) tea.Cmd {
+	runner := m.svc.Runner
+	samplesDir := m.ws.SamplesDir()
 	return func() tea.Msg {
-		runner := exec.NewRunner(m.log)
-		fb := exec.NewFastboot(runner, m.ws.SamplesDir())
+		fb := exec.NewFastboot(runner, samplesDir)
 		ctx := context.Background()
 		if _, err := fb.RunChecked(ctx, "oem", stage); err != nil {
 			return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("oem %s: %w", stage, err)}

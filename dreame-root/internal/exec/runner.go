@@ -18,6 +18,13 @@ type Result struct {
 	Duration time.Duration
 }
 
+// CmdRunner is the interface for executing subprocesses.
+// Implementations include Runner (real), DryRunner (simulation), and PlaybackRunner (replay).
+type CmdRunner interface {
+	Run(ctx context.Context, name string, args ...string) (*Result, error)
+	RunInDir(ctx context.Context, dir string, name string, args ...string) (*Result, error)
+}
+
 // Runner executes subprocesses with logging and timeout support.
 type Runner struct {
 	log *logger.Logger

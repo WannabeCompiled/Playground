@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"dreame-root/internal/exec"
 	"dreame-root/internal/services"
 	"dreame-root/internal/tui"

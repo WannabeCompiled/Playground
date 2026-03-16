@@ -322,9 +322,12 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 
 	case prepStepUdev:
 		runner := m.svc.Runner
+		dryRun := m.svc.DryRun
 		return func() tea.Msg {
-			if err := os.WriteFile(udevRulesPath, []byte(udevRules), 0o644); err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: err}
+			if !dryRun {
+				if err := os.WriteFile(udevRulesPath, []byte(udevRules), 0o644); err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: err}
+				}
 			}
 			runner.Run(context.Background(), "udevadm", "control", "--reload-rules")
 			runner.Run(context.Background(), "udevadm", "trigger")

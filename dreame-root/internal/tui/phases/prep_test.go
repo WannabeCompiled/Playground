@@ -164,7 +164,7 @@ func TestPrepModel_FullSequence(t *testing.T) {
 	svc := drySvc()
 	model := NewPrepModel(ws, svc, false)
 
-	// Walk through all 10 steps
+	// Walk through all 9 steps
 	for step := 1; step <= totalPrepSteps; step++ {
 		var result any
 		switch step {

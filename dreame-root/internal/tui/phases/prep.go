@@ -21,15 +21,9 @@ const (
 	valetudoURL   = "https://github.com/Hypfer/Valetudo/releases/latest/download/valetudo-aarch64"
 	httpbridgeURL = "https://github.com/Hypfer/valetudo-helper-httpbridge/releases/latest/download/valetudo-helper-httpbridge-amd64"
 
-	udevRulesPath = "/etc/udev/rules.d/99-dreame-root.rules"
-	udevRules     = `# Allwinner FEL mode (sunxi-tools)
-SUBSYSTEM=="usb", ATTR{idVendor}=="1f3a", ATTR{idProduct}=="efe8", MODE="0666", GROUP="plugdev"
-# Android fastboot
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="d00d", MODE="0666", GROUP="plugdev"
-`
 )
 
-const totalPrepSteps = 10
+const totalPrepSteps = 9
 
 // Prep step IDs.
 const (
@@ -40,7 +34,6 @@ const (
 	prepStepStage1
 	prepStepHttpbridge
 	prepStepValetudo
-	prepStepUdev
 	prepStepReadme
 	prepStepSave
 )
@@ -71,7 +64,6 @@ func NewPrepModel(ws *workspace.Workspace, svc *services.Services, altScreen boo
 		"Downloading stage1 FEL package",
 		"Downloading valetudo-helper-httpbridge",
 		"Downloading Valetudo (aarch64)",
-		"Setting up udev rules",
 		"Generating workspace README",
 		"Saving state",
 	}
@@ -317,20 +309,6 @@ func (m PrepModel) runStep(stepID int) tea.Cmd {
 			if err := os.Chmod(path, 0o755); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
-			return tui.StepCompleteMsg{StepID: stepID}
-		}
-
-	case prepStepUdev:
-		runner := m.svc.Runner
-		dryRun := m.svc.DryRun
-		return func() tea.Msg {
-			if !dryRun {
-				if err := os.WriteFile(udevRulesPath, []byte(udevRules), 0o644); err != nil {
-					return tui.StepCompleteMsg{StepID: stepID, Err: err}
-				}
-			}
-			runner.Run(context.Background(), "udevadm", "control", "--reload-rules")
-			runner.Run(context.Background(), "udevadm", "trigger")
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 

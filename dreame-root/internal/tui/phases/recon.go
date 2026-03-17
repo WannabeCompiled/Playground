@@ -378,7 +378,12 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		samplesDir := m.ws.SamplesDir()
 		fsblPath := m.ws.Path("stage1", "fsbl_ddr4.bin")
 		payloadPath := m.ws.Path("stage1", "payload.bin")
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				// Skip the real FEL→fastboot boot sequence (includes 5s+ sleep and device polling)
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			fel := exec.NewFEL(runner)
 			fb := exec.NewFastboot(runner, samplesDir)
 			ctx := context.Background()
@@ -442,7 +447,13 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		runner := m.svc.Runner
 		samplesDir := m.ws.SamplesDir()
 		zipPath := m.ws.Path("samples", "dreame_x40ultra_samples.zip")
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				// Create a placeholder zip — real zip command would fail on placeholder sample files
+				os.WriteFile(zipPath, []byte("[dry-run placeholder zip]"), 0o644)
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			ctx := context.Background()
 			res, err := runner.RunInDir(ctx, samplesDir, "zip",
 				zipPath, "dustx100.bin", "dustx101.bin", "dustx102.bin")
@@ -459,7 +470,13 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 		state := m.state
 		zipPath := m.ws.Path("samples", "dreame_x40ultra_samples.zip")
 		backupZipPath := m.ws.Path("backups", "dreame_x40ultra_samples.zip")
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				// Create placeholder backup and skip file info computation
+				os.WriteFile(backupZipPath, []byte("[dry-run placeholder backup]"), 0o644)
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			data, err := os.ReadFile(zipPath)
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read samples zip: %w", err)}

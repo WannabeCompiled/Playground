@@ -543,7 +543,17 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 	case flashStepUnpackZip:
 		zipPath := m.zipPath
 		dustbuilderDir := m.ws.DustbuilderDir()
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				// Create placeholder firmware files — no real zip exists in dry-run
+				os.MkdirAll(dustbuilderDir, 0o755)
+				for _, f := range expectedFlashFiles {
+					os.WriteFile(filepath.Join(dustbuilderDir, f),
+						[]byte(fmt.Sprintf("[dry-run placeholder: %s]", f)), 0o644)
+				}
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			if _, err := os.Stat(zipPath); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip file not found: %s", zipPath)}
 			}
@@ -557,6 +567,10 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		dustbuilderDir := m.ws.DustbuilderDir()
 		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				// Files are placeholders — skip all verification
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			// Minimum expected sizes (conservative — catches 0-byte / corrupt files)
 			minSizes := map[string]int64{
 				"check.txt":  8,             // short hash string
@@ -572,12 +586,10 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 				if err != nil {
 					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("missing required file: %s (is this the correct dustbuilder zip?)", f)}
 				}
-				if !isDryRun {
-					if minSize, ok := minSizes[f]; ok && info.Size() < minSize {
-						return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf(
-							"file %s is too small: %d bytes (expected at least %d bytes). "+
-								"The zip may be corrupt or incomplete — do NOT flash these files", f, info.Size(), minSize)}
-					}
+				if minSize, ok := minSizes[f]; ok && info.Size() < minSize {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf(
+						"file %s is too small: %d bytes (expected at least %d bytes). "+
+							"The zip may be corrupt or incomplete — do NOT flash these files", f, info.Size(), minSize)}
 				}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
@@ -587,12 +599,18 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		// Capture state pointer for closure (Bubbletea value-type safety)
 		state := m.state
 		dustbuilderDir := m.ws.DustbuilderDir()
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
-			checkData, err := os.ReadFile(filepath.Join(dustbuilderDir, "check.txt"))
-			if err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
+			var checkValue string
+			if isDryRun {
+				checkValue = "dryrun-check-value"
+			} else {
+				checkData, err := os.ReadFile(filepath.Join(dustbuilderDir, "check.txt"))
+				if err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
+				}
+				checkValue = strings.TrimSpace(string(checkData))
 			}
-			checkValue := strings.TrimSpace(string(checkData))
 			configVal := ""
 			if state != nil {
 				state.Files.CheckValue = checkValue
@@ -620,7 +638,11 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		dustbuilderDir := m.ws.DustbuilderDir()
 		fsblPath := filepath.Join(dustbuilderDir, "fsbl.bin")
 		payloadPath := filepath.Join(dustbuilderDir, "payload.bin")
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			fel := exec.NewFEL(runner)
 			fb := exec.NewFastboot(runner, dustbuilderDir)
 			ctx := context.Background()

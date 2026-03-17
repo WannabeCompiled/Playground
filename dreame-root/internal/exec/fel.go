@@ -9,7 +9,7 @@ import (
 
 // FEL provides sunxi-fel specific operations.
 type FEL struct {
-	runner *Runner
+	runner CmdRunner
 
 	// OnStatus is called with status messages during operations.
 	// In TUI mode, this sends messages via tea.Program.Send().
@@ -18,7 +18,7 @@ type FEL struct {
 }
 
 // NewFEL creates a FEL runner.
-func NewFEL(runner *Runner) *FEL {
+func NewFEL(runner CmdRunner) *FEL {
 	return &FEL{runner: runner}
 }
 

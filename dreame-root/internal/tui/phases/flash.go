@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -15,6 +17,7 @@ import (
 
 	"dreame-root/internal/exec"
 	"dreame-root/internal/logger"
+	"dreame-root/internal/services"
 	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 )
@@ -59,6 +62,7 @@ type flashCmd struct {
 type FlashModel struct {
 	ws        *workspace.Workspace
 	log       *logger.Logger
+	svc       *services.Services
 	altScreen bool
 	zipPath   string
 
@@ -75,14 +79,15 @@ type FlashModel struct {
 	felError      string
 
 	// Flash sequence state
-	checkValue string
-	configVal  string
-	countdown  tui.CountdownModel
-	flashCmds  []flashCmd
-	flashStep  int
-	flashDone  []bool // which sub-commands completed
-	flashErr   error
-	ctrlcWarn  bool // show ctrl+c warning briefly
+	checkValue  string
+	configVal   string
+	countdown   tui.CountdownModel
+	flashCmds   []flashCmd
+	flashStep   int
+	flashDone   []bool // which sub-commands completed
+	flashErr    error
+	ctrlcWarn   bool // show ctrl+c warning briefly
+	sigBlocked  chan os.Signal // non-nil while signals are blocked during flash
 }
 
 // expectedFlashFiles are the files that must be present in the dustbuilder zip.
@@ -91,7 +96,7 @@ var expectedFlashFiles = []string{
 }
 
 // NewFlashModel creates a new flash phase model.
-func NewFlashModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool, zipPath string) FlashModel {
+func NewFlashModel(ws *workspace.Workspace, svc *services.Services, altScreen bool, zipPath string) FlashModel {
 	labels := []string{
 		"Loading state",
 		"Unpacking dustbuilder firmware zip",
@@ -116,7 +121,8 @@ func NewFlashModel(ws *workspace.Workspace, log *logger.Logger, altScreen bool, 
 
 	return FlashModel{
 		ws:        ws,
-		log:       log,
+		log:       svc.Logger,
+		svc:       svc,
 		altScreen: altScreen,
 		zipPath:   zipPath,
 		steps:     steps,
@@ -247,6 +253,7 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Err != nil {
 			m.flashErr = msg.Err
 			m.countdown.Stop()
+			m.unblockSignals()
 			m.steps[flashStepFlashSequence-1].State = tui.StepFailed
 			m.steps[flashStepFlashSequence-1].Error = msg.Err.Error()
 			m.Err = msg.Err
@@ -259,6 +266,7 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.flashStep >= len(m.flashCmds) {
 			// All flash commands done!
 			m.countdown.Stop()
+			m.unblockSignals()
 			m.steps[flashStepFlashSequence-1].State = tui.StepSuccess
 			m.phaseState = flashStateRunning
 			return m, m.runStep(flashStepReboot)
@@ -285,8 +293,9 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.runStep(flashStepUnpackZip)
 
 		case flashStepReadCheck:
-			if val, ok := msg.Result.(string); ok {
-				m.checkValue = val
+			if result, ok := msg.Result.(flashCheckResult); ok {
+				m.checkValue = result.checkValue
+				m.configVal = result.configVal
 			}
 			// Start preflight
 			m.steps[flashStepPreflight-1].State = tui.StepRunning
@@ -328,7 +337,11 @@ func (m FlashModel) View() tea.View {
 	var b strings.Builder
 
 	b.WriteString("\n")
-	b.WriteString(tui.StyleBanner.Render("PHASE 2: FLASH (DANGER ZONE)"))
+	banner := "PHASE 2: FLASH (DANGER ZONE)"
+	if m.svc.DryRun {
+		banner += " [DRY RUN]"
+	}
+	b.WriteString(tui.StyleBanner.Render(banner))
 	b.WriteString("\n\n")
 
 	for i := range m.steps {
@@ -448,21 +461,55 @@ func (m *FlashModel) beginFlashSequence() tea.Cmd {
 	m.phaseState = flashStateFlashing
 	m.steps[flashStepFlashSequence-1].State = tui.StepRunning
 
+	// Block SIGINT/SIGTERM during flash to prevent accidental interruption
+	// (skip in dry-run mode to avoid interfering with test harnesses)
+	if !m.svc.DryRun {
+		m.sigBlocked = make(chan os.Signal, 1)
+		signal.Notify(m.sigBlocked, syscall.SIGINT, syscall.SIGTERM)
+	}
+
 	return tea.Batch(m.countdown.Start(), m.runFlashSubStep())
+}
+
+// unblockSignals restores default signal handling after flash completes.
+func (m *FlashModel) unblockSignals() {
+	if m.sigBlocked != nil {
+		signal.Stop(m.sigBlocked)
+		m.sigBlocked = nil
+	}
 }
 
 func (m FlashModel) runFlashSubStep() tea.Cmd {
 	cmd := m.flashCmds[m.flashStep]
+	runner := m.svc.Runner
+	dustbuilderDir := m.ws.DustbuilderDir()
+	// Capture state values needed by the closure (Bubbletea value-type safety)
+	expectedConfig := ""
+	if m.state != nil {
+		expectedConfig = m.state.ConfigValue
+	}
 	return func() tea.Msg {
-		runner := exec.NewRunner(m.log)
-		fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
+		fb := exec.NewFastboot(runner, dustbuilderDir)
 		ctx := context.Background()
 
-		// First command (getvar) uses GetVar, rest use RunChecked
+		// First command (getvar config) — verify device identity
 		if cmd.Args[0] == "getvar" {
 			val, err := fb.GetVar(ctx, cmd.Args[1])
 			if err != nil {
 				return tui.FlashStepMsg{Command: cmd.Label, Err: err}
+			}
+			// C1: Verify config matches what was captured during recon
+			if expectedConfig != "" && val != expectedConfig {
+				return tui.FlashStepMsg{
+					Command: cmd.Label,
+					Err: fmt.Errorf(
+						"CONFIG VALUE MISMATCH — WRONG DEVICE OR CHANGED STATE\n"+
+							"  Expected (from recon): %s\n"+
+							"  Got (from device):     %s\n\n"+
+							"The firmware was built for a different config. Do NOT flash.\n"+
+							"Power off the robot (hold power 15s) and verify you have the correct device.",
+						expectedConfig, val),
+				}
 			}
 			return tui.FlashStepMsg{Command: cmd.Label, Success: true, Output: val}
 		}
@@ -481,8 +528,9 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 
 	switch stepID {
 	case flashStepLoadState:
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			state, err := workspace.LoadState(m.ws.StatePath())
+			state, err := workspace.LoadState(statePath)
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("load state: %w", err)}
 			}
@@ -493,44 +541,72 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case flashStepUnpackZip:
+		zipPath := m.zipPath
+		dustbuilderDir := m.ws.DustbuilderDir()
 		return func() tea.Msg {
-			if _, err := os.Stat(m.zipPath); err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip file not found: %s", m.zipPath)}
+			if _, err := os.Stat(zipPath); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip file not found: %s", zipPath)}
 			}
-			if err := unpackZip(m.zipPath, m.ws.DustbuilderDir()); err != nil {
+			if err := unpackZip(zipPath, dustbuilderDir); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("unpack zip: %w", err)}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case flashStepVerifyFiles:
+		dustbuilderDir := m.ws.DustbuilderDir()
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			// Minimum expected sizes (conservative — catches 0-byte / corrupt files)
+			minSizes := map[string]int64{
+				"check.txt":  8,             // short hash string
+				"toc1.img":   4 * 1024,      // at least 4 KB
+				"boot.img":   1024 * 1024,   // at least 1 MB
+				"rootfs.img": 10 * 1024 * 1024, // at least 10 MB
+				"fsbl.bin":   1024,           // at least 1 KB
+				"payload.bin": 1024,          // at least 1 KB
+			}
 			for _, f := range expectedFlashFiles {
-				p := m.ws.Path("dustbuilder", f)
-				if _, err := os.Stat(p); err != nil {
+				p := filepath.Join(dustbuilderDir, f)
+				info, err := os.Stat(p)
+				if err != nil {
 					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("missing required file: %s (is this the correct dustbuilder zip?)", f)}
+				}
+				if !isDryRun {
+					if minSize, ok := minSizes[f]; ok && info.Size() < minSize {
+						return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf(
+							"file %s is too small: %d bytes (expected at least %d bytes). "+
+								"The zip may be corrupt or incomplete — do NOT flash these files", f, info.Size(), minSize)}
+					}
 				}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
 	case flashStepReadCheck:
+		// Capture state pointer for closure (Bubbletea value-type safety)
+		state := m.state
+		dustbuilderDir := m.ws.DustbuilderDir()
 		return func() tea.Msg {
-			checkData, err := os.ReadFile(m.ws.Path("dustbuilder", "check.txt"))
+			checkData, err := os.ReadFile(filepath.Join(dustbuilderDir, "check.txt"))
 			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
 			}
 			checkValue := strings.TrimSpace(string(checkData))
-			if m.state != nil {
-				m.state.Files.CheckValue = checkValue
-				m.configVal = m.state.ConfigValue
+			configVal := ""
+			if state != nil {
+				state.Files.CheckValue = checkValue
+				configVal = state.ConfigValue
 			}
-			return tui.StepCompleteMsg{StepID: stepID, Result: checkValue}
+			return tui.StepCompleteMsg{StepID: stepID, Result: flashCheckResult{
+				checkValue: checkValue,
+				configVal:  configVal,
+			}}
 		}
 
 	case flashStepVerifyFEL:
+		runner := m.svc.Runner
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
 			fel := exec.NewFEL(runner)
 			ctx := context.Background()
 			if err := fel.Verify(ctx); err != nil {
@@ -540,13 +616,14 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case flashStepBootFastboot:
+		runner := m.svc.Runner
+		dustbuilderDir := m.ws.DustbuilderDir()
+		fsblPath := filepath.Join(dustbuilderDir, "fsbl.bin")
+		payloadPath := filepath.Join(dustbuilderDir, "payload.bin")
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
 			fel := exec.NewFEL(runner)
-			fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
+			fb := exec.NewFastboot(runner, dustbuilderDir)
 			ctx := context.Background()
-			fsblPath := m.ws.Path("dustbuilder", "fsbl.bin")
-			payloadPath := m.ws.Path("dustbuilder", "payload.bin")
 			if err := fel.BootToFastboot(ctx, fsblPath, payloadPath, fb); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("boot to fastboot: %w", err)}
 			}
@@ -554,9 +631,10 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case flashStepReboot:
+		runner := m.svc.Runner
+		dustbuilderDir := m.ws.DustbuilderDir()
 		return func() tea.Msg {
-			runner := exec.NewRunner(m.log)
-			fb := exec.NewFastboot(runner, m.ws.DustbuilderDir())
+			fb := exec.NewFastboot(runner, dustbuilderDir)
 			ctx := context.Background()
 			if err := fb.Reboot(ctx); err != nil {
 				// Non-fatal — robot may reboot on its own
@@ -566,14 +644,16 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 		}
 
 	case flashStepSaveState:
+		state := m.state
+		statePath := m.ws.StatePath()
 		return func() tea.Msg {
-			if m.state == nil {
+			if state == nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("no state loaded")}
 			}
-			if err := m.state.CompletePhase("flash"); err != nil {
+			if err := state.CompletePhase("flash"); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("complete phase: %w", err)}
 			}
-			if err := m.state.Save(m.ws.StatePath()); err != nil {
+			if err := state.Save(statePath); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("save state: %w", err)}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
@@ -581,6 +661,12 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 	}
 
 	return nil
+}
+
+// flashCheckResult carries the check.txt and config values from the read step.
+type flashCheckResult struct {
+	checkValue string
+	configVal  string
 }
 
 // flashFELFailedMsg triggers retry prompt in flash phase.

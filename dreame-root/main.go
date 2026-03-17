@@ -6,7 +6,11 @@ import (
 	"path/filepath"
 
 	"dreame-root/cmd"
+	"dreame-root/internal/download"
+	"dreame-root/internal/exec"
 	"dreame-root/internal/logger"
+	"dreame-root/internal/services"
+	"dreame-root/internal/tui"
 	"dreame-root/internal/workspace"
 
 	"github.com/spf13/cobra"
@@ -15,6 +19,8 @@ import (
 func main() {
 	var workspacePath string
 	var noAltScreen bool
+	var dryRun bool
+	var recordPath string
 
 	rootCmd := &cobra.Command{
 		Use:   "dreame-root",
@@ -36,10 +42,15 @@ and fastboot commands with safety gates.`,
 		"workspace directory path")
 	rootCmd.PersistentFlags().BoolVar(&noAltScreen, "no-alt-screen", false,
 		"disable alt-screen mode (useful for VHS recording)")
+	rootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false,
+		"simulate all operations without executing real commands or downloads")
+	rootCmd.PersistentFlags().StringVar(&recordPath, "record", "",
+		"record all command executions to a JSON file for replay testing")
 
 	// Shared state created in PersistentPreRun and passed via closure
 	var ws *workspace.Workspace
 	var log *logger.Logger
+	var svc *services.Services
 
 	rootCmd.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
 		ws = workspace.New(workspacePath)
@@ -52,19 +63,48 @@ and fastboot commands with safety gates.`,
 			}
 		}
 
+		if dryRun {
+			svc = &services.Services{
+				Runner:     exec.NewDryRunner(log),
+				Downloader: download.NewDryDownloader(log),
+				Checker:    tui.DrySystemChecker{},
+				Logger:     log,
+				DryRun:     true,
+			}
+		} else {
+			var runner exec.CmdRunner = exec.NewRunner(log)
+			if recordPath != "" {
+				runner = exec.NewRecordingRunner(runner, recordPath)
+			}
+			svc = &services.Services{
+				Runner:     runner,
+				Downloader: download.NewHTTPDownloader(),
+				Checker:    tui.RealSystemChecker{},
+				Logger:     log,
+			}
+		}
+
 		return nil
 	}
 
 	rootCmd.PersistentPostRunE = func(_ *cobra.Command, _ []string) error {
+		// Save recording if active
+		if recordPath != "" && svc != nil {
+			if rec, ok := svc.Runner.(*exec.RecordingRunner); ok {
+				if err := rec.Save(); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: could not save recording: %v\n", err)
+				}
+			}
+		}
 		if log != nil {
 			return log.Close()
 		}
 		return nil
 	}
 
-	// Deps closure returns workspace, logger, and alt-screen preference
-	deps3 := func() (*workspace.Workspace, *logger.Logger, bool) {
-		return ws, log, !noAltScreen
+	// Deps closure returns workspace, services, and alt-screen preference
+	deps3 := func() (*workspace.Workspace, *services.Services, bool) {
+		return ws, svc, !noAltScreen
 	}
 	deps2 := func() (*workspace.Workspace, *logger.Logger) {
 		return ws, log

@@ -11,12 +11,61 @@ import (
 	"path/filepath"
 )
 
+// Downloader abstracts file download and extraction operations.
+type Downloader interface {
+	File(ctx context.Context, url, destPath string, minSize, maxSize int64, progress io.Writer) error
+	ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error
+	FileExists(path string, minSize, maxSize int64) bool
+}
+
+// HTTPDownloader is the production implementation using real HTTP downloads.
+type HTTPDownloader struct{}
+
+// NewHTTPDownloader creates a real HTTP downloader.
+func NewHTTPDownloader() *HTTPDownloader {
+	return &HTTPDownloader{}
+}
+
 // File downloads a URL to the given destination path.
 // Writes to a temp file first, then renames on success.
 // If minSize/maxSize are > 0, the downloaded size is validated.
 // If progress is non-nil, download bytes are also written to it for
 // external progress reporting (e.g., via tea.Program.Send).
+func (d *HTTPDownloader) File(ctx context.Context, url, destPath string, minSize, maxSize int64, progress io.Writer) error {
+	return downloadFile(ctx, url, destPath, minSize, maxSize, progress)
+}
+
+// ExtractTarGz downloads a tar.gz URL and extracts it to destDir.
+// If progress is non-nil, download bytes are written to it.
+func (d *HTTPDownloader) ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error {
+	return extractTarGz(ctx, url, destDir, progress)
+}
+
+// FileExists checks if a file exists and optionally validates its size range.
+func (d *HTTPDownloader) FileExists(path string, minSize, maxSize int64) bool {
+	return fileExists(path, minSize, maxSize)
+}
+
+// Standalone functions preserved for backward compatibility with existing callers.
+
+// File downloads a URL to the given destination path.
 func File(ctx context.Context, url, destPath string, minSize, maxSize int64, progress io.Writer) error {
+	return downloadFile(ctx, url, destPath, minSize, maxSize, progress)
+}
+
+// ExtractTarGz downloads a tar.gz URL and extracts it to destDir.
+func ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error {
+	return extractTarGz(ctx, url, destDir, progress)
+}
+
+// FileExists checks if a file exists and optionally validates its size range.
+func FileExists(path string, minSize, maxSize int64) bool {
+	return fileExists(path, minSize, maxSize)
+}
+
+// Internal implementations.
+
+func downloadFile(ctx context.Context, url, destPath string, minSize, maxSize int64, progress io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
@@ -74,9 +123,7 @@ func File(ctx context.Context, url, destPath string, minSize, maxSize int64, pro
 	return nil
 }
 
-// ExtractTarGz downloads a tar.gz URL and extracts it to destDir.
-// If progress is non-nil, download bytes are written to it.
-func ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error {
+func extractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
@@ -136,8 +183,7 @@ func ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) 
 	return nil
 }
 
-// FileExists checks if a file exists and optionally validates its size range.
-func FileExists(path string, minSize, maxSize int64) bool {
+func fileExists(path string, minSize, maxSize int64) bool {
 	info, err := os.Stat(path)
 	if err != nil {
 		return false

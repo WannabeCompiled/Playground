@@ -21,12 +21,12 @@ func (e *FastbootError) Error() string {
 
 // Fastboot provides fastboot-specific operations with safety checks.
 type Fastboot struct {
-	runner *Runner
+	runner CmdRunner
 	dir    string // working directory for file-relative commands
 }
 
 // NewFastboot creates a Fastboot runner.
-func NewFastboot(runner *Runner, workDir string) *Fastboot {
+func NewFastboot(runner CmdRunner, workDir string) *Fastboot {
 	return &Fastboot{runner: runner, dir: workDir}
 }
 

@@ -20,7 +20,14 @@ func NewFlashCmd(deps func() (*workspace.Workspace, *services.Services, bool)) *
 		Use:   "flash <zip-path>",
 		Short: "Flash rooted firmware (DANGER: can brick device if interrupted)",
 		Long:  "Phase 2: Unpack dustbuilder firmware, enter FEL mode, flash via fastboot with safety gates.",
-		Args:  cobra.ExactArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			// In dry-run mode, the zip path is optional since we create placeholders
+			dryRun, _ := cmd.Root().Flags().GetBool("dry-run")
+			if !dryRun && len(args) != 1 {
+				return fmt.Errorf("requires exactly 1 arg (the dustbuilder zip path)")
+			}
+			return nil
+		},
 		RunE: func(_ *cobra.Command, args []string) error {
 			ws, svc, altScreen := deps()
 
@@ -32,7 +39,11 @@ func NewFlashCmd(deps func() (*workspace.Workspace, *services.Services, bool)) *
 				}
 			}
 
-			model := phases.NewFlashModel(ws, svc, altScreen, args[0])
+			zipPath := ""
+			if len(args) > 0 {
+				zipPath = args[0]
+			}
+			model := phases.NewFlashModel(ws, svc, altScreen, zipPath)
 			p := tea.NewProgram(model)
 			finalModel, err := p.Run()
 			if err != nil {

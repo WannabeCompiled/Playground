@@ -463,6 +463,7 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 
 	case installStepSetupHttpbridge:
 		valetudoSrc := m.ws.Path("valetudo", "valetudo")
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
 			wwwDir := filepath.Join(os.TempDir(), "dreame-httpbridge-www")
 			uploadsDir := filepath.Join(wwwDir, "uploads")
@@ -470,14 +471,16 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("create www dir: %w", err)}
 			}
 
-			// Copy valetudo binary to www/
-			valetudoDst := filepath.Join(wwwDir, "valetudo")
-			srcData, err := os.ReadFile(valetudoSrc)
-			if err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read valetudo binary: %w", err)}
-			}
-			if err := os.WriteFile(valetudoDst, srcData, 0o755); err != nil {
-				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("copy valetudo to www: %w", err)}
+			if !isDryRun {
+				// Copy valetudo binary to www/
+				valetudoDst := filepath.Join(wwwDir, "valetudo")
+				srcData, err := os.ReadFile(valetudoSrc)
+				if err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read valetudo binary: %w", err)}
+				}
+				if err := os.WriteFile(valetudoDst, srcData, 0o755); err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("copy valetudo to www: %w", err)}
+				}
 			}
 
 			return installHttpbridgeSetupMsg{wwwDir: wwwDir, uploadsDir: uploadsDir}
@@ -538,7 +541,12 @@ func (m InstallModel) runStep(stepID int) tea.Cmd {
 		uploadsDir := m.uploadsDir
 		state := m.state
 		backupDst := m.ws.Path("backups", "backup.tar")
+		isDryRun := m.svc.DryRun
 		return func() tea.Msg {
+			if isDryRun {
+				// No real backup exists in dry-run
+				return tui.StepCompleteMsg{StepID: stepID}
+			}
 			backupSrc := filepath.Join(uploadsDir, "backup.tar")
 			data, err := os.ReadFile(backupSrc)
 			if err != nil {

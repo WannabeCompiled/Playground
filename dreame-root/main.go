@@ -64,9 +64,13 @@ and fastboot commands with safety gates.`,
 		}
 
 		if dryRun {
+			dryRunner := exec.NewDryRunner(log)
+			dryRunner.Slow = true
+			dryDl := download.NewDryDownloader(log)
+			dryDl.Slow = true
 			svc = &services.Services{
-				Runner:     exec.NewDryRunner(log),
-				Downloader: download.NewDryDownloader(log),
+				Runner:     dryRunner,
+				Downloader: dryDl,
 				Checker:    tui.DrySystemChecker{},
 				Logger:     log,
 				DryRun:     true,

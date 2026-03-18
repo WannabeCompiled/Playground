@@ -185,7 +185,7 @@ func (m PrepModel) View() tea.View {
 		b.WriteString(tui.StyleError.Render("Error: "+m.Err.Error()) + "\n")
 	}
 
-	return tea.View{Content: b.String(), AltScreen: m.altScreen}
+	return tea.View{Content: b.String(), AltScreen: m.altScreen && !m.done}
 }
 
 func (m PrepModel) runStep(stepID int) tea.Cmd {

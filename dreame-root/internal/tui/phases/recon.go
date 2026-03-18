@@ -330,7 +330,7 @@ func (m ReconModel) View() tea.View {
 		b.WriteString(tui.StyleError.Render("Error: "+m.Err.Error()) + "\n")
 	}
 
-	return tea.View{Content: b.String(), AltScreen: m.altScreen}
+	return tea.View{Content: b.String(), AltScreen: m.altScreen && !m.done}
 }
 
 const felInstructions = `  1. Plug breakout PCB into robot debug connector

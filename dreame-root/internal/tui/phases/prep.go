@@ -40,18 +40,19 @@ const (
 
 // PrepModel is the Bubbletea model for the prep phase.
 type PrepModel struct {
-	ws          *workspace.Workspace
-	log         *logger.Logger
-	svc         *services.Services
-	altScreen   bool
-	currentStep int
-	steps       []tui.StepModel
-	spinner     spinner.Model
-	state       *workspace.State
-	vmWarning   string
-	fsWarning   string
-	Err         error
-	done        bool
+	ws            *workspace.Workspace
+	log           *logger.Logger
+	svc           *services.Services
+	altScreen     bool
+	currentStep   int
+	steps         []tui.StepModel
+	spinner       spinner.Model
+	state         *workspace.State
+	vmWarning     string
+	fsWarning     string
+	Err           error
+	done          bool
+	waitingForKey bool // dry-run only: pause for keypress before exit
 }
 
 // NewPrepModel creates a new prep phase model.
@@ -107,6 +108,9 @@ func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" || msg.String() == "q" {
 			return m, tea.Quit
 		}
+		if m.waitingForKey {
+			return m, tea.Quit
+		}
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -156,6 +160,10 @@ func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		nextStep := msg.StepID + 1
 		if nextStep > totalPrepSteps {
 			m.done = true
+			if m.svc.DryRun {
+				m.waitingForKey = true
+				return m, nil // wait for keypress before exit
+			}
 			return m, tea.Quit
 		}
 		return m, m.runStep(nextStep)
@@ -198,6 +206,10 @@ func (m PrepModel) View() tea.View {
 		b.WriteString("\n\n")
 		b.WriteString(tui.StyleSuccess.Render(tui.IconCheck+" Workspace ready at: "+m.ws.Base) + "\n")
 		b.WriteString(tui.StyleInfo.Render("Next step: dreame-root recon") + "\n")
+		if m.waitingForKey {
+			b.WriteString("\n")
+			b.WriteString(tui.StyleInfo.Render("Press any key to exit...") + "\n")
+		}
 	}
 
 	if m.Err != nil {

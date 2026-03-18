@@ -188,6 +188,40 @@ func TestPrepModel_FullSequence(t *testing.T) {
 	if model.Err != nil {
 		t.Errorf("expected no error, got: %v", model.Err)
 	}
+	// dry-run: should wait for a keypress rather than quitting immediately
+	if !model.waitingForKey {
+		t.Error("expected waitingForKey=true in dry-run after all steps")
+	}
+	if !contains(model.View().Content, "Press any key to exit") {
+		t.Error("expected 'Press any key to exit' prompt in dry-run view")
+	}
+}
+
+func TestPrepModel_DryRunKeyPressExits(t *testing.T) {
+	ws := workspace.New(t.TempDir())
+	ws.Init()
+
+	svc := drySvc()
+	model := NewPrepModel(ws, svc, false)
+
+	// Drive through all steps to reach waitingForKey state
+	for step := 1; step <= totalPrepSteps; step++ {
+		var result any
+		if step == prepStepSafety {
+			result = prepSafetyResult{}
+		}
+		newModel, _ := model.Update(tui.StepCompleteMsg{StepID: step, Result: result})
+		model = newModel.(PrepModel)
+	}
+	if !model.waitingForKey {
+		t.Fatal("expected waitingForKey=true")
+	}
+
+	// Any non-quit key should now produce tea.Quit
+	_, cmd := model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Error("expected tea.Quit cmd after keypress when waitingForKey")
+	}
 }
 
 // helpers

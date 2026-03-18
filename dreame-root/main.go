@@ -20,6 +20,7 @@ func main() {
 	var workspacePath string
 	var noAltScreen bool
 	var dryRun bool
+	var slow bool
 	var recordPath string
 	var verbose bool
 
@@ -45,6 +46,8 @@ and fastboot commands with safety gates.`,
 		"disable alt-screen mode (useful for VHS recording)")
 	rootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false,
 		"simulate all operations without executing real commands or downloads")
+	rootCmd.PersistentFlags().BoolVar(&slow, "slow", false,
+		"add artificial delays during dry-run so spinner animations are visible")
 	rootCmd.PersistentFlags().StringVar(&recordPath, "record", "",
 		"record all command executions to a JSON file for replay testing")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false,
@@ -69,9 +72,9 @@ and fastboot commands with safety gates.`,
 
 		if dryRun {
 			dryRunner := exec.NewDryRunner(log)
-			dryRunner.Slow = true
+			dryRunner.Slow = slow
 			dryDl := download.NewDryDownloader(log)
-			dryDl.Slow = true
+			dryDl.Slow = slow
 			svc = &services.Services{
 				Runner:     dryRunner,
 				Downloader: dryDl,

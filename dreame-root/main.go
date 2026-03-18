@@ -21,6 +21,7 @@ func main() {
 	var noAltScreen bool
 	var dryRun bool
 	var recordPath string
+	var verbose bool
 
 	rootCmd := &cobra.Command{
 		Use:   "dreame-root",
@@ -46,11 +47,14 @@ and fastboot commands with safety gates.`,
 		"simulate all operations without executing real commands or downloads")
 	rootCmd.PersistentFlags().StringVar(&recordPath, "record", "",
 		"record all command executions to a JSON file for replay testing")
+	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false,
+		"show individual commands executed under each step")
 
 	// Shared state created in PersistentPreRun and passed via closure
 	var ws *workspace.Workspace
 	var log *logger.Logger
 	var svc *services.Services
+	var recorder *exec.RecordingRunner
 
 	rootCmd.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
 		ws = workspace.New(workspacePath)
@@ -78,7 +82,9 @@ and fastboot commands with safety gates.`,
 		} else {
 			var runner exec.CmdRunner = exec.NewRunner(log)
 			if recordPath != "" {
-				runner = exec.NewRecordingRunner(runner, recordPath)
+				rec := exec.NewRecordingRunner(runner, recordPath)
+				recorder = rec
+				runner = rec
 			}
 			svc = &services.Services{
 				Runner:     runner,
@@ -88,16 +94,29 @@ and fastboot commands with safety gates.`,
 			}
 		}
 
+		if verbose {
+			cmdCh := make(chan string, 1)
+			svc.Verbose = true
+			svc.CmdCh = cmdCh
+			svc.Runner = &exec.NotifyingRunner{
+				Inner: svc.Runner,
+				OnCmd: func(name string, args []string) {
+					select {
+					case cmdCh <- exec.FormatCmd(name, args):
+					default:
+					}
+				},
+			}
+		}
+
 		return nil
 	}
 
 	rootCmd.PersistentPostRunE = func(_ *cobra.Command, _ []string) error {
 		// Save recording if active
-		if recordPath != "" && svc != nil {
-			if rec, ok := svc.Runner.(*exec.RecordingRunner); ok {
-				if err := rec.Save(); err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: could not save recording: %v\n", err)
-				}
+		if recorder != nil {
+			if err := recorder.Save(); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not save recording: %v\n", err)
 			}
 		}
 		if log != nil {

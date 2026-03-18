@@ -93,7 +93,7 @@ func NewInstallModel(ws *workspace.Workspace, svc *services.Services, altScreen 
 
 	steps := make([]tui.StepModel, len(labels))
 	for i, l := range labels {
-		steps[i] = tui.NewStep(i+1, totalInstallSteps, l)
+		steps[i] = tui.NewStep(i+1, totalInstallSteps, l, svc.Verbose)
 	}
 
 	s := spinner.New(spinner.WithSpinner(spinner.Dot))
@@ -109,7 +109,16 @@ func NewInstallModel(ws *workspace.Workspace, svc *services.Services, altScreen 
 }
 
 func (m InstallModel) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.runStep(installStepLoadState))
+	return tea.Batch(m.spinner.Tick, m.runStep(installStepLoadState), m.listenForCmd())
+}
+
+func (m InstallModel) listenForCmd() tea.Cmd {
+	if m.svc.CmdCh == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return tui.CmdNotifyMsg{Cmd: <-m.svc.CmdCh}
+	}
 }
 
 func (m InstallModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -147,6 +156,14 @@ func (m InstallModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+
+	case tui.CmdNotifyMsg:
+		for i := range m.steps {
+			if m.steps[i].State == tui.StepRunning {
+				m.steps[i].AppendCmd(msg.Cmd)
+			}
+		}
+		return m, m.listenForCmd()
 
 	case tui.PromptResultMsg:
 		switch m.phaseState {

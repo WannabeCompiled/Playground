@@ -70,7 +70,7 @@ func NewPrepModel(ws *workspace.Workspace, svc *services.Services, altScreen boo
 
 	steps := make([]tui.StepModel, len(labels))
 	for i, l := range labels {
-		steps[i] = tui.NewStep(i+1, totalPrepSteps, l)
+		steps[i] = tui.NewStep(i+1, totalPrepSteps, l, svc.Verbose)
 	}
 
 	s := spinner.New(spinner.WithSpinner(spinner.Dot))
@@ -86,7 +86,19 @@ func NewPrepModel(ws *workspace.Workspace, svc *services.Services, altScreen boo
 }
 
 func (m PrepModel) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.runStep(prepStepSafety))
+	return tea.Batch(m.spinner.Tick, m.runStep(prepStepSafety), m.listenForCmd())
+}
+
+// listenForCmd returns a Cmd that waits for one command notification on
+// svc.CmdCh and delivers it as a CmdNotifyMsg. Returns nil when verbose
+// mode is disabled.
+func (m PrepModel) listenForCmd() tea.Cmd {
+	if m.svc.CmdCh == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return tui.CmdNotifyMsg{Cmd: <-m.svc.CmdCh}
+	}
 }
 
 func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -106,6 +118,14 @@ func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+
+	case tui.CmdNotifyMsg:
+		for i := range m.steps {
+			if m.steps[i].State == tui.StepRunning {
+				m.steps[i].AppendCmd(msg.Cmd)
+			}
+		}
+		return m, m.listenForCmd()
 
 	case tui.StepCompleteMsg:
 		idx := msg.StepID - 1

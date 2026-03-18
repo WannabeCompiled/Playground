@@ -92,7 +92,7 @@ func NewReconModel(ws *workspace.Workspace, svc *services.Services, altScreen bo
 
 	steps := make([]tui.StepModel, len(labels))
 	for i, l := range labels {
-		steps[i] = tui.NewStep(i+1, totalReconSteps, l)
+		steps[i] = tui.NewStep(i+1, totalReconSteps, l, svc.Verbose)
 	}
 
 	s := spinner.New(spinner.WithSpinner(spinner.Dot))
@@ -108,7 +108,16 @@ func NewReconModel(ws *workspace.Workspace, svc *services.Services, altScreen bo
 }
 
 func (m ReconModel) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.runStep(reconStepLoadState))
+	return tea.Batch(m.spinner.Tick, m.runStep(reconStepLoadState), m.listenForCmd())
+}
+
+func (m ReconModel) listenForCmd() tea.Cmd {
+	if m.svc.CmdCh == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return tui.CmdNotifyMsg{Cmd: <-m.svc.CmdCh}
+	}
 }
 
 func (m ReconModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -140,6 +149,14 @@ func (m ReconModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+
+	case tui.CmdNotifyMsg:
+		for i := range m.steps {
+			if m.steps[i].State == tui.StepRunning {
+				m.steps[i].AppendCmd(msg.Cmd)
+			}
+		}
+		return m, m.listenForCmd()
 
 	case tui.PromptResultMsg:
 		switch m.phaseState {
@@ -330,7 +347,7 @@ func (m ReconModel) View() tea.View {
 		b.WriteString(tui.StyleError.Render("Error: "+m.Err.Error()) + "\n")
 	}
 
-	return tea.View{Content: b.String(), AltScreen: m.altScreen}
+	return tea.View{Content: b.String(), AltScreen: m.altScreen && !m.done}
 }
 
 const felInstructions = `  1. Plug breakout PCB into robot debug connector

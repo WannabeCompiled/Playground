@@ -51,3 +51,8 @@ type PreflightResultMsg struct {
 type PhaseCompleteMsg struct {
 	Err error
 }
+
+// CmdNotifyMsg is sent when a command is about to be executed (verbose mode).
+type CmdNotifyMsg struct {
+	Cmd string
+}

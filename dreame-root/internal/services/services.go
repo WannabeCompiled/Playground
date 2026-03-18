@@ -16,4 +16,6 @@ type Services struct {
 	Checker    tui.SystemChecker
 	Logger     *logger.Logger
 	DryRun     bool
+	Verbose    bool
+	CmdCh      chan string // receives command strings when Verbose=true
 }

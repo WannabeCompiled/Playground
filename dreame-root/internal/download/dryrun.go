@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"dreame-root/internal/logger"
 )
@@ -12,8 +13,11 @@ import (
 // DryDownloader simulates downloads by creating small placeholder files.
 // This allows downstream code (os.Stat checks, file reads) to work without
 // actual HTTP requests.
+// When Slow is true, operations sleep briefly so the TUI spinner is visible
+// during dry-run walkthroughs.
 type DryDownloader struct {
-	Log *logger.Logger
+	Log  *logger.Logger
+	Slow bool
 }
 
 // NewDryDownloader creates a dry-run downloader.
@@ -25,6 +29,9 @@ func (d *DryDownloader) File(ctx context.Context, url, destPath string, minSize,
 	if d.Log != nil {
 		d.Log.Log("[DRY] download %s → %s", url, destPath)
 	}
+	if d.Slow {
+		time.Sleep(500 * time.Millisecond)
+	}
 	os.MkdirAll(filepath.Dir(destPath), 0o755)
 	return os.WriteFile(destPath, []byte("[dry-run placeholder for "+url+"]"), 0o644)
 }
@@ -32,6 +39,9 @@ func (d *DryDownloader) File(ctx context.Context, url, destPath string, minSize,
 func (d *DryDownloader) ExtractTarGz(ctx context.Context, url, destDir string, progress io.Writer) error {
 	if d.Log != nil {
 		d.Log.Log("[DRY] extract %s → %s", url, destDir)
+	}
+	if d.Slow {
+		time.Sleep(500 * time.Millisecond)
 	}
 	os.MkdirAll(destDir, 0o755)
 	// Create placeholder files that the stage1 download would produce

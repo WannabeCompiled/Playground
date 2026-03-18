@@ -114,7 +114,7 @@ func NewFlashModel(ws *workspace.Workspace, svc *services.Services, altScreen bo
 
 	steps := make([]tui.StepModel, len(labels))
 	for i, l := range labels {
-		steps[i] = tui.NewStep(i+1, totalFlashSteps, l)
+		steps[i] = tui.NewStep(i+1, totalFlashSteps, l, svc.Verbose)
 	}
 
 	s := spinner.New(spinner.WithSpinner(spinner.Dot))
@@ -132,7 +132,16 @@ func NewFlashModel(ws *workspace.Workspace, svc *services.Services, altScreen bo
 }
 
 func (m FlashModel) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.runStep(flashStepLoadState))
+	return tea.Batch(m.spinner.Tick, m.runStep(flashStepLoadState), m.listenForCmd())
+}
+
+func (m FlashModel) listenForCmd() tea.Cmd {
+	if m.svc.CmdCh == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return tui.CmdNotifyMsg{Cmd: <-m.svc.CmdCh}
+	}
 }
 
 func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -181,6 +190,14 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+
+	case tui.CmdNotifyMsg:
+		for i := range m.steps {
+			if m.steps[i].State == tui.StepRunning {
+				m.steps[i].AppendCmd(msg.Cmd)
+			}
+		}
+		return m, m.listenForCmd()
 
 	case tui.CountdownTickMsg:
 		var cmd tea.Cmd
@@ -442,7 +459,7 @@ func (m FlashModel) View() tea.View {
 		b.WriteString(tui.StyleError.Render("Error: "+m.Err.Error()) + "\n")
 	}
 
-	return tea.View{Content: b.String(), AltScreen: m.altScreen}
+	return tea.View{Content: b.String(), AltScreen: m.altScreen && !m.done}
 }
 
 func (m *FlashModel) beginFlashSequence() tea.Cmd {

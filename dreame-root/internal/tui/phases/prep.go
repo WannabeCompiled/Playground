@@ -40,18 +40,19 @@ const (
 
 // PrepModel is the Bubbletea model for the prep phase.
 type PrepModel struct {
-	ws          *workspace.Workspace
-	log         *logger.Logger
-	svc         *services.Services
-	altScreen   bool
-	currentStep int
-	steps       []tui.StepModel
-	spinner     spinner.Model
-	state       *workspace.State
-	vmWarning   string
-	fsWarning   string
-	Err         error
-	done        bool
+	ws            *workspace.Workspace
+	log           *logger.Logger
+	svc           *services.Services
+	altScreen     bool
+	currentStep   int
+	steps         []tui.StepModel
+	spinner       spinner.Model
+	state         *workspace.State
+	vmWarning     string
+	fsWarning     string
+	Err           error
+	done          bool
+	waitingForKey bool // dry-run only: pause for keypress before exit
 }
 
 // NewPrepModel creates a new prep phase model.
@@ -70,7 +71,7 @@ func NewPrepModel(ws *workspace.Workspace, svc *services.Services, altScreen boo
 
 	steps := make([]tui.StepModel, len(labels))
 	for i, l := range labels {
-		steps[i] = tui.NewStep(i+1, totalPrepSteps, l)
+		steps[i] = tui.NewStep(i+1, totalPrepSteps, l, svc.Verbose)
 	}
 
 	s := spinner.New(spinner.WithSpinner(spinner.Dot))
@@ -86,13 +87,28 @@ func NewPrepModel(ws *workspace.Workspace, svc *services.Services, altScreen boo
 }
 
 func (m PrepModel) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.runStep(prepStepSafety))
+	return tea.Batch(m.spinner.Tick, m.runStep(prepStepSafety), m.listenForCmd())
+}
+
+// listenForCmd returns a Cmd that waits for one command notification on
+// svc.CmdCh and delivers it as a CmdNotifyMsg. Returns nil when verbose
+// mode is disabled.
+func (m PrepModel) listenForCmd() tea.Cmd {
+	if m.svc.CmdCh == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return tui.CmdNotifyMsg{Cmd: <-m.svc.CmdCh}
+	}
 }
 
 func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" || msg.String() == "q" {
+			return m, tea.Quit
+		}
+		if m.waitingForKey {
 			return m, tea.Quit
 		}
 
@@ -106,6 +122,14 @@ func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+
+	case tui.CmdNotifyMsg:
+		for i := range m.steps {
+			if m.steps[i].State == tui.StepRunning {
+				m.steps[i].AppendCmd(msg.Cmd)
+			}
+		}
+		return m, m.listenForCmd()
 
 	case tui.StepCompleteMsg:
 		idx := msg.StepID - 1
@@ -136,6 +160,10 @@ func (m PrepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		nextStep := msg.StepID + 1
 		if nextStep > totalPrepSteps {
 			m.done = true
+			if m.svc.DryRun {
+				m.waitingForKey = true
+				return m, nil // wait for keypress before exit
+			}
 			return m, tea.Quit
 		}
 		return m, m.runStep(nextStep)
@@ -178,6 +206,10 @@ func (m PrepModel) View() tea.View {
 		b.WriteString("\n\n")
 		b.WriteString(tui.StyleSuccess.Render(tui.IconCheck+" Workspace ready at: "+m.ws.Base) + "\n")
 		b.WriteString(tui.StyleInfo.Render("Next step: dreame-root recon") + "\n")
+		if m.waitingForKey {
+			b.WriteString("\n")
+			b.WriteString(tui.StyleInfo.Render("Press any key to exit...") + "\n")
+		}
 	}
 
 	if m.Err != nil {
@@ -185,7 +217,7 @@ func (m PrepModel) View() tea.View {
 		b.WriteString(tui.StyleError.Render("Error: "+m.Err.Error()) + "\n")
 	}
 
-	return tea.View{Content: b.String(), AltScreen: m.altScreen}
+	return tea.View{Content: b.String(), AltScreen: m.altScreen && !m.done}
 }
 
 func (m PrepModel) runStep(stepID int) tea.Cmd {

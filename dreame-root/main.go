@@ -20,7 +20,9 @@ func main() {
 	var workspacePath string
 	var noAltScreen bool
 	var dryRun bool
+	var slow bool
 	var recordPath string
+	var verbose bool
 
 	rootCmd := &cobra.Command{
 		Use:   "dreame-root",
@@ -44,13 +46,18 @@ and fastboot commands with safety gates.`,
 		"disable alt-screen mode (useful for VHS recording)")
 	rootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false,
 		"simulate all operations without executing real commands or downloads")
+	rootCmd.PersistentFlags().BoolVar(&slow, "slow", false,
+		"add artificial delays during dry-run so spinner animations are visible")
 	rootCmd.PersistentFlags().StringVar(&recordPath, "record", "",
 		"record all command executions to a JSON file for replay testing")
+	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false,
+		"show individual commands executed under each step")
 
 	// Shared state created in PersistentPreRun and passed via closure
 	var ws *workspace.Workspace
 	var log *logger.Logger
 	var svc *services.Services
+	var recorder *exec.RecordingRunner
 
 	rootCmd.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
 		ws = workspace.New(workspacePath)
@@ -64,9 +71,13 @@ and fastboot commands with safety gates.`,
 		}
 
 		if dryRun {
+			dryRunner := exec.NewDryRunner(log)
+			dryRunner.Slow = slow
+			dryDl := download.NewDryDownloader(log)
+			dryDl.Slow = slow
 			svc = &services.Services{
-				Runner:     exec.NewDryRunner(log),
-				Downloader: download.NewDryDownloader(log),
+				Runner:     dryRunner,
+				Downloader: dryDl,
 				Checker:    tui.DrySystemChecker{},
 				Logger:     log,
 				DryRun:     true,
@@ -74,7 +85,9 @@ and fastboot commands with safety gates.`,
 		} else {
 			var runner exec.CmdRunner = exec.NewRunner(log)
 			if recordPath != "" {
-				runner = exec.NewRecordingRunner(runner, recordPath)
+				rec := exec.NewRecordingRunner(runner, recordPath)
+				recorder = rec
+				runner = rec
 			}
 			svc = &services.Services{
 				Runner:     runner,
@@ -84,16 +97,29 @@ and fastboot commands with safety gates.`,
 			}
 		}
 
+		if verbose {
+			cmdCh := make(chan string, 1)
+			svc.Verbose = true
+			svc.CmdCh = cmdCh
+			svc.Runner = &exec.NotifyingRunner{
+				Inner: svc.Runner,
+				OnCmd: func(name string, args []string) {
+					select {
+					case cmdCh <- exec.FormatCmd(name, args):
+					default:
+					}
+				},
+			}
+		}
+
 		return nil
 	}
 
 	rootCmd.PersistentPostRunE = func(_ *cobra.Command, _ []string) error {
 		// Save recording if active
-		if recordPath != "" && svc != nil {
-			if rec, ok := svc.Runner.(*exec.RecordingRunner); ok {
-				if err := rec.Save(); err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: could not save recording: %v\n", err)
-				}
+		if recorder != nil {
+			if err := recorder.Save(); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not save recording: %v\n", err)
 			}
 		}
 		if log != nil {

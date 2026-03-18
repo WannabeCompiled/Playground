@@ -12,9 +12,12 @@ import (
 // DryRunner simulates command execution without running real subprocesses.
 // It logs what it would do and returns canned responses appropriate for
 // each command. Tests can override responses via the Overrides map.
+// When Slow is true, Run sleeps for the simulated Duration so the TUI
+// spinner is visible during dry-run walkthroughs.
 type DryRunner struct {
 	Log       *logger.Logger
 	Overrides map[string]*Result
+	Slow      bool
 }
 
 // NewDryRunner creates a DryRunner with sensible defaults.
@@ -37,10 +40,17 @@ func (d *DryRunner) RunInDir(ctx context.Context, dir string, name string, args 
 	}
 
 	if r, ok := d.Overrides[key]; ok {
+		if d.Slow {
+			time.Sleep(r.Duration)
+		}
 		return r, nil
 	}
 
-	return d.defaultResult(name, args), nil
+	result := d.defaultResult(name, args)
+	if d.Slow {
+		time.Sleep(result.Duration)
+	}
+	return result, nil
 }
 
 func (d *DryRunner) defaultResult(name string, args []string) *Result {

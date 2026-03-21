@@ -116,10 +116,34 @@ func (f *Fastboot) Devices(ctx context.Context) (bool, error) {
 	return combined != "" && strings.Contains(combined, "Android Fastboot"), nil
 }
 
+// containsOkay checks for "OKAY" as a distinct token in fastboot output.
+// Fastboot prints lines like "OKAY [  0.123s]" — we match OKAY that is NOT
+// embedded inside another word (to avoid false positives from error messages
+// that happen to contain "okay" in descriptive text).
 func containsOkay(s string) bool {
-	return strings.Contains(strings.ToUpper(s), "OKAY")
+	upper := strings.ToUpper(s)
+	for _, line := range strings.Split(upper, "\n") {
+		line = strings.TrimSpace(line)
+		// Match "OKAY" at start of line (standard fastboot success format)
+		if strings.HasPrefix(line, "OKAY") {
+			return true
+		}
+		// Also match "... OKAY" where OKAY follows a space (some fastboot variants)
+		if strings.Contains(line, " OKAY") {
+			return true
+		}
+	}
+	return false
 }
 
+// containsFailed checks for "FAILED" as a distinct token in fastboot output.
 func containsFailed(s string) bool {
-	return strings.Contains(strings.ToUpper(s), "FAILED")
+	upper := strings.ToUpper(s)
+	for _, line := range strings.Split(upper, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "FAILED") || strings.Contains(line, " FAILED") {
+			return true
+		}
+	}
+	return false
 }

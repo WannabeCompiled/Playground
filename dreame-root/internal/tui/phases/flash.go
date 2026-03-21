@@ -496,6 +496,13 @@ func (m *FlashModel) unblockSignals() {
 	}
 }
 
+// flashCmdTimeout is the per-command timeout for each flash sub-step.
+// This prevents a single hung fastboot command from blocking until the
+// hardware watchdog reboots the device mid-flash (which causes a soft-brick).
+// 45 seconds is generous for any individual command while staying well under
+// the total 160-second watchdog budget.
+const flashCmdTimeout = 45 * time.Second
+
 func (m FlashModel) runFlashSubStep() tea.Cmd {
 	cmd := m.flashCmds[m.flashStep]
 	runner := m.svc.Runner
@@ -507,7 +514,8 @@ func (m FlashModel) runFlashSubStep() tea.Cmd {
 	}
 	return func() tea.Msg {
 		fb := exec.NewFastboot(runner, dustbuilderDir)
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), flashCmdTimeout)
+		defer cancel()
 
 		// First command (getvar config) — verify device identity
 		if cmd.Args[0] == "getvar" {

@@ -356,9 +356,10 @@ func TestFlashModel_PostToc1FailureShowsRecoveryCommands(t *testing.T) {
 	flash := newModel.(FlashModel)
 
 	view := flash.View()
-	// Should NOT say "power off"
-	if contains(view.Content, "Power off") || contains(view.Content, "power off") {
-		t.Error("post-toc1 failure should NOT advise powering off the robot")
+	// Should NOT advise powering off as a recovery action
+	// (the message says "Do NOT power off" which is correct — we check for the BAD advice pattern)
+	if contains(view.Content, "safe to power off") || contains(view.Content, "Power off the robot (hold") {
+		t.Error("post-toc1 failure should NOT advise powering off the robot as a recovery action")
 	}
 	// Should show remaining commands
 	if !contains(view.Content, "DO NOT POWER OFF") {

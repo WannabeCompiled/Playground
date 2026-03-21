@@ -294,6 +294,137 @@ func TestFlashModel_RunFlashSubStep_WithPlayback(t *testing.T) {
 	}
 }
 
+func TestFlashModel_Toc1CompletedTracking(t *testing.T) {
+	ws := workspace.New(t.TempDir())
+	ws.Init()
+
+	svc := drySvc()
+	model := NewFlashModel(ws, svc, false, "/tmp/test.zip")
+
+	// Set up flash commands (same as real flash sequence)
+	model.flashCmds = []flashCmd{
+		{Label: "fastboot getvar config", Args: []string{"getvar", "config"}},
+		{Label: "fastboot oem dust abc", Args: []string{"oem", "dust", "abc"}},
+		{Label: "fastboot oem prep", Args: []string{"oem", "prep"}},
+		{Label: "fastboot flash toc1 toc1.img", Args: []string{"flash", "toc1", "toc1.img"}},
+		{Label: "fastboot flash boot1 boot.img", Args: []string{"flash", "boot1", "boot.img"}},
+	}
+	model.flashDone = make([]bool, 5)
+	model.flashStep = 0
+	model.phaseState = flashStateFlashing
+
+	// Step through getvar, dust, prep — toc1 should NOT be completed yet
+	for i := 0; i < 3; i++ {
+		newModel, _ := model.Update(tui.FlashStepMsg{Command: model.flashCmds[model.flashStep].Label, Success: true})
+		model = newModel.(FlashModel)
+	}
+	if model.toc1Completed {
+		t.Error("toc1Completed should be false before toc1 step")
+	}
+
+	// Complete toc1 step
+	newModel, _ := model.Update(tui.FlashStepMsg{Command: "fastboot flash toc1 toc1.img", Success: true})
+	model = newModel.(FlashModel)
+	if !model.toc1Completed {
+		t.Error("toc1Completed should be true after toc1 step succeeds")
+	}
+}
+
+func TestFlashModel_PostToc1FailureShowsRecoveryCommands(t *testing.T) {
+	ws := workspace.New(t.TempDir())
+	ws.Init()
+
+	svc := drySvc()
+	model := NewFlashModel(ws, svc, false, "/tmp/test.zip")
+
+	model.flashCmds = []flashCmd{
+		{Label: "fastboot flash toc1 toc1.img", Args: []string{"flash", "toc1", "toc1.img"}},
+		{Label: "fastboot flash boot1 boot.img", Args: []string{"flash", "boot1", "boot.img"}},
+		{Label: "fastboot flash rootfs1 rootfs.img", Args: []string{"flash", "rootfs1", "rootfs.img"}},
+	}
+	model.flashDone = make([]bool, 3)
+	model.flashStep = 0
+	model.phaseState = flashStateFlashing
+	model.toc1Completed = true
+	model.flashStep = 1 // toc1 done, now on boot1
+
+	// boot1 fails
+	newModel, _ := model.Update(tui.FlashStepMsg{
+		Command: "fastboot flash boot1 boot.img",
+		Err:     &testError{msg: "device disconnected"},
+	})
+	flash := newModel.(FlashModel)
+
+	view := flash.View()
+	// Should NOT say "power off"
+	if contains(view.Content, "Power off") || contains(view.Content, "power off") {
+		t.Error("post-toc1 failure should NOT advise powering off the robot")
+	}
+	// Should show remaining commands
+	if !contains(view.Content, "DO NOT POWER OFF") {
+		t.Error("post-toc1 failure should show DO NOT POWER OFF warning")
+	}
+	if !contains(view.Content, "rootfs1") {
+		t.Error("post-toc1 failure should show remaining flash commands including rootfs1")
+	}
+}
+
+func TestFlashModel_PreToc1FailureIsSafe(t *testing.T) {
+	ws := workspace.New(t.TempDir())
+	ws.Init()
+
+	svc := drySvc()
+	model := NewFlashModel(ws, svc, false, "/tmp/test.zip")
+
+	model.flashCmds = []flashCmd{
+		{Label: "fastboot oem dust abc", Args: []string{"oem", "dust", "abc"}},
+		{Label: "fastboot oem prep", Args: []string{"oem", "prep"}},
+	}
+	model.flashDone = make([]bool, 2)
+	model.flashStep = 0
+	model.phaseState = flashStateFlashing
+
+	// dust command fails
+	newModel, _ := model.Update(tui.FlashStepMsg{
+		Command: "fastboot oem dust abc",
+		Err:     &testError{msg: "FAILED (remote: invalid check value)"},
+	})
+	flash := newModel.(FlashModel)
+
+	view := flash.View()
+	// Pre-toc1 failure SHOULD mention safe to power off
+	if !contains(view.Content, "safe to power off") {
+		t.Error("pre-toc1 failure should say it's safe to power off")
+	}
+}
+
+func TestValidateCheckValue(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{"valid hex 32 chars", "836064ae31f4806c844f708ab8398367", false},
+		{"valid hex 64 chars", "836064ae31f4806c844f708ab8398367836064ae31f4806c844f708ab8398367", false},
+		{"empty", "", true},
+		{"too short", "abc", true},
+		{"non-hex character", "836064ae31f4806c844f708ab839836g", true},
+		{"spaces", "836064ae 31f4806c", true},
+		{"newline", "836064ae\n31f4806c844f708ab8398367", true},
+		{"HTML content", "<html>not a check value</html>", true},
+		{"uppercase hex", "836064AE31F4806C844F708AB8398367", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateCheckValue(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateCheckValue(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // drySvcType helps construct Services with custom runners for tests.
 type drySvcType struct {
 	runner exec.CmdRunner

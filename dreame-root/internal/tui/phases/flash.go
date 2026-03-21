@@ -324,8 +324,7 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.steps[flashStepPreflight-1].State = tui.StepRunning
 			m.phaseState = flashStatePreflight
 			m.preflight = tui.NewPreflight([]string{
-				"Robot is docked in its base station",
-				"Robot is charging (LED indicates charging) and battery is not critically low",
+				"Robot has sufficient battery (not critically low)",
 				"USB cable is a known-good data cable (short, not charge-only) connected to a USB 2.0 port",
 				"USB cable is connected from breakout PCB to this computer (no other fastboot devices attached)",
 				"OTG ID Jumper on breakout PCB is NOT set",

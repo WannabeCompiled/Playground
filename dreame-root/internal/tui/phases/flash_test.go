@@ -65,7 +65,7 @@ func TestFlashModel_PreflightFailureAborts(t *testing.T) {
 
 	newModel, cmd := model.Update(tui.PreflightResultMsg{
 		Passed: false,
-		Failed: "Robot is not docked",
+		Failed: "Robot has insufficient battery",
 	})
 
 	flash := newModel.(FlashModel)

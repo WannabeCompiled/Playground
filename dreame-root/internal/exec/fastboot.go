@@ -13,9 +13,7 @@ type FastbootError struct {
 }
 
 func (e *FastbootError) Error() string {
-	return fmt.Sprintf("fastboot command failed: %s\nOutput:\n%s\n\n"+
-		"ACTION REQUIRED: Stop immediately. Power off the robot (hold power 15s). "+
-		"Do NOT attempt to continue. Re-read the flashing instructions before retrying.",
+	return fmt.Sprintf("fastboot command failed: %s\nOutput:\n%s",
 		e.Command, e.Output)
 }
 

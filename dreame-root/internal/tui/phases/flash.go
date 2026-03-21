@@ -79,15 +79,16 @@ type FlashModel struct {
 	felError      string
 
 	// Flash sequence state
-	checkValue  string
-	configVal   string
-	countdown   tui.CountdownModel
-	flashCmds   []flashCmd
-	flashStep   int
-	flashDone   []bool // which sub-commands completed
-	flashErr    error
-	ctrlcWarn   bool // show ctrl+c warning briefly
-	sigBlocked  chan os.Signal // non-nil while signals are blocked during flash
+	checkValue    string
+	configVal     string
+	countdown     tui.CountdownModel
+	flashCmds     []flashCmd
+	flashStep     int
+	flashDone     []bool // which sub-commands completed
+	flashErr      error
+	toc1Completed bool // true after toc1 flash succeeds — past point of no return
+	ctrlcWarn     bool // show ctrl+c warning briefly
+	sigBlocked    chan os.Signal // non-nil while signals are blocked during flash
 }
 
 // expectedFlashFiles are the files that must be present in the dustbuilder zip.
@@ -279,6 +280,11 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.flashDone[m.flashStep] = true
+		// Track toc1 completion — after toc1, secure boot is defeated and
+		// remaining partitions MUST be flashed or the device won't boot.
+		if m.flashStep < len(m.flashCmds) && strings.Contains(m.flashCmds[m.flashStep].Label, "toc1") {
+			m.toc1Completed = true
+		}
 		m.flashStep++
 		if m.flashStep >= len(m.flashCmds) {
 			// All flash commands done!
@@ -432,14 +438,34 @@ func (m FlashModel) View() tea.View {
 		}
 	}
 
-	// Flash failure recovery info
+	// Flash failure recovery info — different advice depending on whether
+	// toc1 has been flashed (past point of no return for secure boot).
 	if m.flashErr != nil {
 		b.WriteString("\n")
-		b.WriteString(tui.StyleDangerBox.Render(
-			"FLASH FAILED\n\n"+
-				m.flashErr.Error()+"\n\n"+
-				"DO NOT PANIC. Power off the robot (hold power 15s).\n"+
-				"The robot may still be recoverable. Re-read the rooting guide.") + "\n")
+		if m.toc1Completed {
+			// CRITICAL: After toc1, powering off without completing boot/rootfs
+			// flash will leave the device unable to boot (soft-brick).
+			recovery := "FLASH FAILED — DO NOT POWER OFF THE ROBOT!\n\n" +
+				m.flashErr.Error() + "\n\n" +
+				"Secure boot has been defeated (toc1 was flashed).\n" +
+				"The remaining partitions MUST be written or the device will not boot.\n\n" +
+				"RECOVERY: Stay in fastboot mode and run these commands manually:\n"
+			for i := m.flashStep; i < len(m.flashCmds); i++ {
+				recovery += "  " + m.flashCmds[i].Label + "\n"
+			}
+			recovery += "  fastboot reboot\n\n" +
+				"If fastboot has disconnected, re-enter FEL mode and try again.\n" +
+				"Do NOT power off until all boot/rootfs partitions are written."
+			b.WriteString(tui.StyleDangerBox.Render(recovery) + "\n")
+		} else {
+			// Before toc1: safe to power off and retry from scratch.
+			b.WriteString(tui.StyleDangerBox.Render(
+				"FLASH FAILED\n\n"+
+					m.flashErr.Error()+"\n\n"+
+					"This failure occurred BEFORE secure boot was modified.\n"+
+					"It is safe to power off the robot (hold power 15s) and retry.\n"+
+					"Re-read the flashing instructions before trying again.") + "\n")
+		}
 		b.WriteString("\n")
 		b.WriteString(tui.StyleDim.Render("Press q to exit.") + "\n")
 	}

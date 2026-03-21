@@ -325,8 +325,9 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.phaseState = flashStatePreflight
 			m.preflight = tui.NewPreflight([]string{
 				"Robot is docked in its base station",
-				"Robot is charging (LED indicates charging)",
-				"USB cable is connected from breakout PCB to this computer",
+				"Robot is charging (LED indicates charging) and battery is not critically low",
+				"USB cable is a known-good data cable (short, not charge-only) connected to a USB 2.0 port",
+				"USB cable is connected from breakout PCB to this computer (no other fastboot devices attached)",
 				"OTG ID Jumper on breakout PCB is NOT set",
 				"You have read and understood the full flashing procedure",
 			})
@@ -610,8 +611,13 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 				}
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
-			if _, err := os.Stat(zipPath); err != nil {
+			zipInfo, err := os.Stat(zipPath)
+			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip file not found: %s", zipPath)}
+			}
+			// Check available disk space — on Debian Live, workspace is often in RAM
+			if err := checkDiskSpace(dustbuilderDir, zipInfo.Size()*2); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			if err := unpackZip(zipPath, dustbuilderDir); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("unpack zip: %w", err)}
@@ -718,8 +724,8 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 			fb := exec.NewFastboot(runner, dustbuilderDir)
 			ctx := context.Background()
 			if err := fb.Reboot(ctx); err != nil {
-				// Non-fatal — robot may reboot on its own
-				return tui.StepCompleteMsg{StepID: stepID}
+				// Non-fatal but warn — robot may reboot on its own via watchdog
+				return tui.StepCompleteMsg{StepID: stepID, Result: "reboot command failed: " + err.Error() + " (robot may reboot on its own)"}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
@@ -790,6 +796,27 @@ func unpackZip(zipPath, destDir string) error {
 		rc.Close()
 	}
 
+	return nil
+}
+
+// checkDiskSpace verifies there's enough free space in the target directory.
+// On Debian Live, the workspace is often in RAM (tmpfs), so space is limited.
+func checkDiskSpace(dir string, requiredBytes int64) error {
+	// Ensure directory exists for statfs
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		// Non-fatal — can't check, proceed anyway
+		return nil
+	}
+	available := int64(stat.Bavail) * int64(stat.Bsize)
+	if available < requiredBytes {
+		return fmt.Errorf("insufficient disk space: %d MB available, need at least %d MB. "+
+			"On Debian Live, workspace is in RAM — use --workspace /mnt/<usb-drive>/dreame-workspace",
+			available/(1024*1024), requiredBytes/(1024*1024))
+	}
 	return nil
 }
 

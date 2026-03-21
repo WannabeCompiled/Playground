@@ -356,7 +356,7 @@ const felInstructions = `  1. Plug breakout PCB into robot debug connector
   6. After 5 seconds, release robot power button (keep holding PCB button)
   7. Hold PCB button for 3 more seconds, then release
   8. Robot button LEDs should pulse
-  9. Now plug USB cable into laptop`
+  9. Now plug USB cable into laptop (prefer USB 2.0 port — USB 3.0 has known timing issues)`
 
 func (m ReconModel) runStep(stepID int) tea.Cmd {
 	idx := stepID - 1

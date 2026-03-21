@@ -12,8 +12,7 @@ Once you enter fastboot, a **160-second hardware watchdog timer** starts. You mu
 
 Confirm ALL of these before proceeding:
 
-- [ ] Robot is **docked** in its base station
-- [ ] Robot is **charging** (LED indicates charging) and battery is not critically low
+- [ ] Robot has **sufficient battery** (not critically low)
 - [ ] USB cable is a **known-good data cable** (short, not charge-only), plugged into a **USB 2.0 port**
 - [ ] No other Android/fastboot devices are connected to this computer
 - [ ] USB OTG ID Jumper on breakout PCB is **NOT** set

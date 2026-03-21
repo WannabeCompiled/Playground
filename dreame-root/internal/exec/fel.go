@@ -101,16 +101,17 @@ func (f *FEL) BootToFastboot(ctx context.Context, fsblPath, payloadPath string, 
 		return fmt.Errorf("exe payload: %w", err)
 	}
 
-	// Poll for fastboot device
+	// Poll for fastboot device — 30s is generous but some hardware
+	// takes longer to initialize after payload execution
 	f.status("Waiting for fastboot device...")
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(30 * time.Second)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-deadline:
-			return fmt.Errorf("timeout waiting for fastboot device (15s)")
+			return fmt.Errorf("timeout waiting for fastboot device (30s)")
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:

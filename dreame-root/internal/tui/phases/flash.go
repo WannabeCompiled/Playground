@@ -79,15 +79,16 @@ type FlashModel struct {
 	felError      string
 
 	// Flash sequence state
-	checkValue  string
-	configVal   string
-	countdown   tui.CountdownModel
-	flashCmds   []flashCmd
-	flashStep   int
-	flashDone   []bool // which sub-commands completed
-	flashErr    error
-	ctrlcWarn   bool // show ctrl+c warning briefly
-	sigBlocked  chan os.Signal // non-nil while signals are blocked during flash
+	checkValue    string
+	configVal     string
+	countdown     tui.CountdownModel
+	flashCmds     []flashCmd
+	flashStep     int
+	flashDone     []bool // which sub-commands completed
+	flashErr      error
+	toc1Completed bool // true after toc1 flash succeeds — past point of no return
+	ctrlcWarn     bool // show ctrl+c warning briefly
+	sigBlocked    chan os.Signal // non-nil while signals are blocked during flash
 }
 
 // expectedFlashFiles are the files that must be present in the dustbuilder zip.
@@ -279,6 +280,11 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.flashDone[m.flashStep] = true
+		// Track toc1 completion — after toc1, secure boot is defeated and
+		// remaining partitions MUST be flashed or the device won't boot.
+		if m.flashStep < len(m.flashCmds) && strings.Contains(m.flashCmds[m.flashStep].Label, "toc1") {
+			m.toc1Completed = true
+		}
 		m.flashStep++
 		if m.flashStep >= len(m.flashCmds) {
 			// All flash commands done!
@@ -318,9 +324,9 @@ func (m FlashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.steps[flashStepPreflight-1].State = tui.StepRunning
 			m.phaseState = flashStatePreflight
 			m.preflight = tui.NewPreflight([]string{
-				"Robot is docked in its base station",
-				"Robot is charging (LED indicates charging)",
-				"USB cable is connected from breakout PCB to this computer",
+				"Robot has sufficient battery (not critically low)",
+				"USB cable is a known-good data cable (short, not charge-only) connected to a USB 2.0 port",
+				"USB cable is connected from breakout PCB to this computer (no other fastboot devices attached)",
 				"OTG ID Jumper on breakout PCB is NOT set",
 				"You have read and understood the full flashing procedure",
 			})
@@ -426,20 +432,45 @@ func (m FlashModel) View() tea.View {
 			}
 		}
 
+		// Note about expected sparse format warning (shown during boot/rootfs flashing)
+		if m.flashStep >= 4 && m.flashErr == nil { // boot1 and beyond
+			b.WriteString(tui.StyleDim.Render("\n  Note: \"Invalid sparse file format at header magic\" warnings are NORMAL and safe to ignore.") + "\n")
+		}
+
 		if m.ctrlcWarn {
 			b.WriteString("\n")
 			b.WriteString(tui.StyleError.Render("⚠ CANNOT INTERRUPT — DEVICE WILL BRICK") + "\n")
 		}
 	}
 
-	// Flash failure recovery info
+	// Flash failure recovery info — different advice depending on whether
+	// toc1 has been flashed (past point of no return for secure boot).
 	if m.flashErr != nil {
 		b.WriteString("\n")
-		b.WriteString(tui.StyleDangerBox.Render(
-			"FLASH FAILED\n\n"+
-				m.flashErr.Error()+"\n\n"+
-				"DO NOT PANIC. Power off the robot (hold power 15s).\n"+
-				"The robot may still be recoverable. Re-read the rooting guide.") + "\n")
+		if m.toc1Completed {
+			// CRITICAL: After toc1, powering off without completing boot/rootfs
+			// flash will leave the device unable to boot (soft-brick).
+			recovery := "FLASH FAILED — DO NOT POWER OFF THE ROBOT!\n\n" +
+				m.flashErr.Error() + "\n\n" +
+				"Secure boot has been defeated (toc1 was flashed).\n" +
+				"The remaining partitions MUST be written or the device will not boot.\n\n" +
+				"RECOVERY: Stay in fastboot mode and run these commands manually:\n"
+			for i := m.flashStep; i < len(m.flashCmds); i++ {
+				recovery += "  " + m.flashCmds[i].Label + "\n"
+			}
+			recovery += "  fastboot reboot\n\n" +
+				"If fastboot has disconnected, re-enter FEL mode and try again.\n" +
+				"Do NOT power off until all boot/rootfs partitions are written."
+			b.WriteString(tui.StyleDangerBox.Render(recovery) + "\n")
+		} else {
+			// Before toc1: safe to power off and retry from scratch.
+			b.WriteString(tui.StyleDangerBox.Render(
+				"FLASH FAILED\n\n"+
+					m.flashErr.Error()+"\n\n"+
+					"This failure occurred BEFORE secure boot was modified.\n"+
+					"It is safe to power off the robot (hold power 15s) and retry.\n"+
+					"Re-read the flashing instructions before trying again.") + "\n")
+		}
 		b.WriteString("\n")
 		b.WriteString(tui.StyleDim.Render("Press q to exit.") + "\n")
 	}
@@ -496,6 +527,13 @@ func (m *FlashModel) unblockSignals() {
 	}
 }
 
+// flashCmdTimeout is the per-command timeout for each flash sub-step.
+// This prevents a single hung fastboot command from blocking until the
+// hardware watchdog reboots the device mid-flash (which causes a soft-brick).
+// 45 seconds is generous for any individual command while staying well under
+// the total 160-second watchdog budget.
+const flashCmdTimeout = 45 * time.Second
+
 func (m FlashModel) runFlashSubStep() tea.Cmd {
 	cmd := m.flashCmds[m.flashStep]
 	runner := m.svc.Runner
@@ -507,7 +545,8 @@ func (m FlashModel) runFlashSubStep() tea.Cmd {
 	}
 	return func() tea.Msg {
 		fb := exec.NewFastboot(runner, dustbuilderDir)
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), flashCmdTimeout)
+		defer cancel()
 
 		// First command (getvar config) — verify device identity
 		if cmd.Args[0] == "getvar" {
@@ -571,8 +610,13 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 				}
 				return tui.StepCompleteMsg{StepID: stepID}
 			}
-			if _, err := os.Stat(zipPath); err != nil {
+			zipInfo, err := os.Stat(zipPath)
+			if err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("zip file not found: %s", zipPath)}
+			}
+			// Check available disk space — on Debian Live, workspace is often in RAM
+			if err := checkDiskSpace(dustbuilderDir, zipInfo.Size()*2); err != nil {
+				return tui.StepCompleteMsg{StepID: stepID, Err: err}
 			}
 			if err := unpackZip(zipPath, dustbuilderDir); err != nil {
 				return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("unpack zip: %w", err)}
@@ -627,6 +671,9 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
 				}
 				checkValue = strings.TrimSpace(string(checkData))
+				if err := validateCheckValue(checkValue); err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("invalid check.txt: %w", err)}
+				}
 			}
 			configVal := ""
 			if state != nil {
@@ -676,8 +723,8 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 			fb := exec.NewFastboot(runner, dustbuilderDir)
 			ctx := context.Background()
 			if err := fb.Reboot(ctx); err != nil {
-				// Non-fatal — robot may reboot on its own
-				return tui.StepCompleteMsg{StepID: stepID}
+				// Non-fatal but warn — robot may reboot on its own via watchdog
+				return tui.StepCompleteMsg{StepID: stepID, Result: "reboot command failed: " + err.Error() + " (robot may reboot on its own)"}
 			}
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
@@ -748,5 +795,47 @@ func unpackZip(zipPath, destDir string) error {
 		rc.Close()
 	}
 
+	return nil
+}
+
+// checkDiskSpace verifies there's enough free space in the target directory.
+// On Debian Live, the workspace is often in RAM (tmpfs), so space is limited.
+func checkDiskSpace(dir string, requiredBytes int64) error {
+	// Ensure directory exists for statfs
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		// Non-fatal — can't check, proceed anyway
+		return nil
+	}
+	available := int64(stat.Bavail) * int64(stat.Bsize)
+	if available < requiredBytes {
+		return fmt.Errorf("insufficient disk space: %d MB available, need at least %d MB. "+
+			"On Debian Live, workspace is in RAM — use --workspace /mnt/<usb-drive>/dreame-workspace",
+			available/(1024*1024), requiredBytes/(1024*1024))
+	}
+	return nil
+}
+
+// validateCheckValue verifies the check.txt content looks like a valid
+// dustbuilder check value (hex string, reasonable length). Catches corrupted
+// or wrong files before they're passed to "fastboot oem dust <value>".
+func validateCheckValue(value string) error {
+	if len(value) == 0 {
+		return fmt.Errorf("check.txt is empty")
+	}
+	if len(value) < 8 {
+		return fmt.Errorf("check value too short (%d chars): %q — is this the correct dustbuilder zip?", len(value), value)
+	}
+	if len(value) > 256 {
+		return fmt.Errorf("check value too long (%d chars) — check.txt may be corrupted or is not the expected file", len(value))
+	}
+	for _, c := range value {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return fmt.Errorf("check value contains non-hex character %q — check.txt may be corrupted", string(c))
+		}
+	}
 	return nil
 }

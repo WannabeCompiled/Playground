@@ -113,7 +113,7 @@ func (f *Fastboot) Devices(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("fastboot devices: %w", err)
 	}
 	combined := strings.TrimSpace(res.Stdout + res.Stderr)
-	return combined != "" && strings.Contains(combined, "fastboot"), nil
+	return combined != "" && strings.Contains(combined, "Android Fastboot"), nil
 }
 
 func containsOkay(s string) bool {

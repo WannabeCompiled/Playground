@@ -432,6 +432,11 @@ func (m FlashModel) View() tea.View {
 			}
 		}
 
+		// Note about expected sparse format warning (shown during boot/rootfs flashing)
+		if m.flashStep >= 4 && m.flashErr == nil { // boot1 and beyond
+			b.WriteString(tui.StyleDim.Render("\n  Note: \"Invalid sparse file format at header magic\" warnings are NORMAL and safe to ignore.") + "\n")
+		}
+
 		if m.ctrlcWarn {
 			b.WriteString("\n")
 			b.WriteString(tui.StyleError.Render("⚠ CANNOT INTERRUPT — DEVICE WILL BRICK") + "\n")

@@ -666,6 +666,9 @@ func (m FlashModel) runStep(stepID int) tea.Cmd {
 					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("read check.txt: %w", err)}
 				}
 				checkValue = strings.TrimSpace(string(checkData))
+				if err := validateCheckValue(checkValue); err != nil {
+					return tui.StepCompleteMsg{StepID: stepID, Err: fmt.Errorf("invalid check.txt: %w", err)}
+				}
 			}
 			configVal := ""
 			if state != nil {
@@ -787,5 +790,26 @@ func unpackZip(zipPath, destDir string) error {
 		rc.Close()
 	}
 
+	return nil
+}
+
+// validateCheckValue verifies the check.txt content looks like a valid
+// dustbuilder check value (hex string, reasonable length). Catches corrupted
+// or wrong files before they're passed to "fastboot oem dust <value>".
+func validateCheckValue(value string) error {
+	if len(value) == 0 {
+		return fmt.Errorf("check.txt is empty")
+	}
+	if len(value) < 8 {
+		return fmt.Errorf("check value too short (%d chars): %q — is this the correct dustbuilder zip?", len(value), value)
+	}
+	if len(value) > 256 {
+		return fmt.Errorf("check value too long (%d chars) — check.txt may be corrupted or is not the expected file", len(value))
+	}
+	for _, c := range value {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return fmt.Errorf("check value contains non-hex character %q — check.txt may be corrupted", string(c))
+		}
+	}
 	return nil
 }

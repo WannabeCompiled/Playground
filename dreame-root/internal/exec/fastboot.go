@@ -104,14 +104,34 @@ func (f *Fastboot) Reboot(ctx context.Context) error {
 	return nil
 }
 
-// Devices runs "fastboot devices" and returns true if a device is found.
+// Devices runs "fastboot devices" and returns true if exactly one device is found.
+// Returns an error if multiple fastboot devices are detected (would flash wrong device).
 func (f *Fastboot) Devices(ctx context.Context) (bool, error) {
 	res, err := f.runner.RunInDir(ctx, f.dir, "fastboot", "devices")
 	if err != nil {
 		return false, fmt.Errorf("fastboot devices: %w", err)
 	}
 	combined := strings.TrimSpace(res.Stdout + res.Stderr)
-	return combined != "" && strings.Contains(combined, "Android Fastboot"), nil
+	if combined == "" {
+		return false, nil
+	}
+
+	// Count fastboot device lines (format: "<serial>\tfastboot" or "<serial> Android Fastboot")
+	deviceCount := 0
+	for _, line := range strings.Split(combined, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && (strings.Contains(line, "fastboot") || strings.Contains(line, "Android Fastboot")) {
+			deviceCount++
+		}
+	}
+
+	if deviceCount > 1 {
+		return false, fmt.Errorf("multiple fastboot devices detected (%d). "+
+			"Disconnect all other Android/fastboot devices before proceeding — "+
+			"flashing the wrong device would be catastrophic", deviceCount)
+	}
+
+	return deviceCount == 1, nil
 }
 
 // containsOkay checks for "OKAY" as a distinct token in fastboot output.

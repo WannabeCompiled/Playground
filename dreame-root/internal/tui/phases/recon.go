@@ -16,7 +16,7 @@ import (
 	"dreame-root/internal/workspace"
 )
 
-const totalReconSteps = 16
+const totalReconSteps = 15
 
 // Recon step IDs.
 const (
@@ -33,7 +33,6 @@ const (
 	reconStepSampleDustx102
 	reconStepPackageZip
 	reconStepCopyBackup
-	reconStepReboot
 	reconStepNextSteps
 	reconStepSaveState
 )
@@ -85,7 +84,6 @@ func NewReconModel(ws *workspace.Workspace, svc *services.Services, altScreen bo
 		"Sampling data (dustx102.bin, ~400MB)",
 		"Packaging samples zip",
 		"Copying samples zip to backups",
-		"Rebooting robot",
 		"Recon complete!",
 		"Saving state",
 	}
@@ -509,17 +507,6 @@ func (m ReconModel) runStep(stepID int) tea.Cmd {
 				}
 				state.Files.SamplesZip = fi
 			}
-			return tui.StepCompleteMsg{StepID: stepID}
-		}
-
-	case reconStepReboot:
-		runner := m.svc.Runner
-		samplesDir := m.ws.SamplesDir()
-		return func() tea.Msg {
-			fb := exec.NewFastboot(runner, samplesDir)
-			ctx := context.Background()
-			// Non-fatal — robot may already be rebooting or user powers off manually
-			fb.Reboot(ctx)
 			return tui.StepCompleteMsg{StepID: stepID}
 		}
 
